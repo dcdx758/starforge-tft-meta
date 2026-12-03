@@ -41,8 +41,10 @@ jobs:
           source = source.replace("        if (!match || !isCurrentRanked(match)) continue", `        if (match && fetched <= 2) {
                     const info = match.info
                     console.log('Scope probe', JSON.stringify({
-                      region, set: info?.tft_set_number, setName: info?.tft_set_core_name, queue: info?.queue_id,
+                      region, set: info?.tft_set_number, setName: Reflect.get(info ?? {}, 'tft_set_core_name'), queue: info?.queue_id,
                       version: info?.game_version, started: info?.game_datetime, boards: info?.participants?.length,
+                      trait: info?.participants?.[0]?.traits?.slice(0, 4).map((entry: { name: string }) => entry.name),
+                      items: info?.participants?.[0]?.units?.slice(0, 5).flatMap((entry: { itemNames?: string[] }) => entry.itemNames ?? []),
                       units: info?.participants?.[0]?.units?.slice(0, 5).map((unit: RiotMatchRecord['info']['participants'][number]['units'][number]) => unit.character_id),
                       fields: Object.keys(info ?? {}),
                     }))
