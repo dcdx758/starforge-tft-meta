@@ -2,7 +2,8 @@ name: Sync TFT Ranked Meta
 
 on:
   push:
-    branches: [main]
+    branches:
+      - main
     paths: ['.github/workflows/sync-tft-meta.yml']
   schedule:
     - cron: '0 * * * *'
