@@ -32,38 +32,29 @@ jobs:
           restore-keys: |
             meta-pool-v3-
       - run: npm install --ignore-scripts --no-audit
-      - name: Probe current Riot match scope
+      - name: Inspect current official static sources
         run: |
           node --input-type=module <<'NODE'
-          import { readFile, writeFile } from 'node:fs/promises'
-          const name = 'scripts/sync-riot-meta.ts'
-          let source = await readFile(name, 'utf8')
-          source = source.replace("        if (!match || !isCurrentRanked(match)) continue", `        if (match && fetched <= 2) {
-                    const info = match.info
-                    console.log('Scope probe', JSON.stringify({
-                      region, set: info?.tft_set_number, setName: Reflect.get(info ?? {}, 'tft_set_core_name'), queue: info?.queue_id,
-                      version: info?.game_version, started: info?.game_datetime, boards: info?.participants?.length,
-                      trait: info?.participants?.[0]?.traits?.slice(0, 4).map((entry: { name: string }) => entry.name),
-                      items: info?.participants?.[0]?.units?.slice(0, 5).flatMap((entry: { itemNames?: string[] }) => entry.itemNames ?? []),
-                      units: info?.participants?.[0]?.units?.slice(0, 5).map((unit: RiotMatchRecord['info']['participants'][number]['units'][number]) => unit.character_id),
-                      fields: Object.keys(info ?? {}),
-                    }))
-                  }
-                  if (!match || !isCurrentRanked(match)) continue`)
-          await writeFile(name, source)
+          const roots = {
+            riotZh: 'https://ddragon.leagueoflegends.com/cdn/16.23.1/data/zh_CN/',
+            riotEn: 'https://ddragon.leagueoflegends.com/cdn/16.23.1/data/en_US/',
+            riotTft: 'https://ddragon.leagueoflegends.com/cdn/19.1.0/data/zh_CN/',
+            qq: 'https://game.gtimg.cn/images/lol/act/img/tft/js/',
+          }
+          const paths = {riotZh:['tft-champion.json','tft-trait.json'],riotEn:['tft-champion.json','tft-trait.json'],riotTft:['tft-champion.json'],qq:['chess.js','race.js','job.js','equip.js','hex.js']}
+          await Promise.all(Object.entries(paths).flatMap(([source, names]) => names.map(async (name) => {
+            try {
+              const response = await fetch(roots[source] + name, {signal: AbortSignal.timeout(11000)})
+              if (!response.ok) { console.log('Catalog probe',JSON.stringify({source,name,status:response.status})); return }
+              const doc = await response.json()
+              const records = Object.values(doc.data ?? {})
+              const sample = records[0] ?? {}
+              const keys = ['id','version','name','alias','englishName','displayName','characterid','hero_EN_name','imagePath','traits','tftChampionId','tip','set','tier','tag','enName','cost','type','level']
+              const relevant = Object.fromEntries(Object.entries(sample).filter(([id]) => keys.includes(id)))
+              console.log('Catalog probe',JSON.stringify({source,name,status:response.status, version:doc.version,season:doc.season,count:records.length, keys:Object.keys(sample), sample:relevant, identity:records.slice(0,6).map((row)=>[row.id,row.name,row.alias,row.hero_EN_name,row.displayName])}))
+            } catch (e) { console.log('Catalog probe',JSON.stringify({source,name,error:e.message})) }
+          })))
           NODE
-          npm run sync:meta
-        env:
-          RIOT_API_KEY: ${{ secrets.RIOT_API_KEY }}
-          RIOT_REGIONS: kr,jp1,na1,br1,euw1,eun1,tw2,vn2
-          META_SAMPLE_PLAYERS: '3'
-          META_MATCHES_PER_PLAYER: '4'
-          META_NEW_MATCHES_PER_REGION: '5'
-          META_WINDOW_HOURS: '72'
-          META_HALF_LIFE_HOURS: '24'
-          META_MAX_POOL_MATCHES: '30000'
-          META_POOL_FILE: data/match-pool.json
-          META_OUT_FILE: data/meta-latest.json
       - name: Save 72h rolling match pool cache
         if: ${{ false }}
         uses: actions/cache/save@v4
