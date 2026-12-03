@@ -226,6 +226,7 @@ async function main(): Promise<void> {
   const halfLifeHours = envInt('META_HALF_LIFE_HOURS', 24, 1, 72)
   const maxPoolMatches = envInt('META_MAX_POOL_MATCHES', 30_000, 100, 30_000)
   const newMatchesPerRegion = envInt('META_NEW_MATCHES_PER_REGION', 900, 1, 1800)
+  const aggregateOnly = process.env.META_AGGREGATE_ONLY === 'true'
   const outFile = resolve(process.env.META_OUT_FILE || 'data/meta-latest.json')
   const poolFile = resolve(process.env.META_POOL_FILE || 'data/match-pool.json')
 
@@ -260,7 +261,7 @@ async function main(): Promise<void> {
   const rotation = Math.floor(nowMs / 3_600_000)
   console.log('[3/5] 采样翡翠至王者：' + platforms.join(', '))
   const fetchedDetails = new Set<string>()
-  const collected = await Promise.allSettled([...platformGroups].map(async ([region, group]) => {
+  const collected = aggregateOnly ? [] : await Promise.allSettled([...platformGroups].map(async ([region, group]) => {
     const matchesLimiter = new RateLimiter(1300)
     const ids = new Map<string, RiotRankTier>()
     for (const platform of group) {
@@ -315,7 +316,7 @@ async function main(): Promise<void> {
     }
   }))
   for (const result of collected) if (result.status === 'rejected') console.warn('部分区服采样失败：', result.reason)
-  if (collected.every((result) => result.status === 'rejected')) throw new Error('所有区服采样失败')
+  if (collected.length && collected.every((result) => result.status === 'rejected')) throw new Error('所有区服采样失败')
   
   const rolledMatches = [...poolById.values()]
     .sort((a, b) => (b.info?.game_datetime ?? 0) - (a.info?.game_datetime ?? 0))
@@ -329,22 +330,32 @@ async function main(): Promise<void> {
   await atomicWriteUtf8(poolFile, JSON.stringify(poolSnapshot))
 
   console.log('[5/5] 新增 ' + newFetchedCount + ' 场，滚动池共 ' + rolledMatches.length + ' 场')
-  if (!newFetchedCount) throw new Error('本轮没有新增当前补丁排位样本，保留已发布快照')
-  const outputs = META_RANKS.map(({ id, file }) => {
+  if (!newFetchedCount && !aggregateOnly) throw new Error('本轮没有新增当前补丁排位样本，保留已发布快照')
+  const outputs = META_RANKS.flatMap(({ id, file }) => {
     const matches = matchesForRank(rolledMatches, id)
+    if (!matches.length) {
+      console.warn(file + ' 暂无该段位排位样本，保留已发布快照')
+      return []
+    }
     const bundle = aggregateRiotMatches(matches, {
       dataset, rank: id, targetPatch: dataset.patch, nowIso: new Date(nowMs).toISOString(),
-      minCompSamples: envInt('META_MIN_COMP_SAMPLES', 12, 3, 200),
+      minCompSamples: Math.min(envInt('META_MIN_COMP_SAMPLES', 12, 3, 200), Math.max(3, Math.ceil(matches.length / 20))),
       maxComps: envInt('META_MAX_COMPS', 64, 40, 80),
       windowHours, halfLifeHours,
       maxPerPrimaryTrait: envInt('META_MAX_PER_TRAIT', 8, 4, 20),
     })
-    if (!bundle.data.comps.length) throw new Error(file + ' 有效样本不足，保留已发布快照')
-    console.log(file + ' · ' + matches.length + ' 场 · ' + bundle.data.comps.length + ' 套阵容')
-    return { file: resolve(dirname(outFile), file), content: encodeRankBundle(bundle) }
+    if (!bundle.data.statsSample?.boards) {
+      console.warn(file + ' 没有可用的当前卡池棋盘，保留已发布快照')
+      return []
+    }
+    const content = encodeRankBundle(bundle)
+    console.log(file + ' · ' + matches.length + ' 场 · ' + bundle.data.statsSample.boards + ' 个棋盘 · ' + bundle.data.comps.length + ' 套阵容')
+    return [{ rank: id, file: resolve(dirname(outFile), file), content }]
   })
+  const baseline = outputs.find(({ rank }) => rank === 'emerald_plus')
+  if (!baseline) throw new Error('当前补丁没有可发布的翡翠+排位样本')
   for (const { file, content } of outputs) await atomicWriteUtf8(file, content)
-  await atomicWriteUtf8(outFile, outputs[0].content)
+  await atomicWriteUtf8(outFile, baseline.content)
 
 }
 
