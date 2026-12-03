@@ -1,0 +1,62 @@
+name: Sync TFT Ranked Meta
+
+on:
+  schedule:
+    - cron: '0 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: tft-meta-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Restore 72h rolling match pool cache
+        uses: actions/cache/restore@v4
+        with:
+          path: data/match-pool.json
+          key: meta-pool-v3-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            meta-pool-v3-
+      - run: npm install --ignore-scripts --no-audit
+      - run: npm run sync:meta
+        env:
+          RIOT_API_KEY: ${{ secrets.RIOT_API_KEY }}
+          RIOT_REGIONS: kr,jp1,na1,br1,euw1,eun1,tw2,vn2
+          META_SAMPLE_PLAYERS: '72'
+          META_MATCHES_PER_PLAYER: '20'
+          META_WINDOW_HOURS: '72'
+          META_HALF_LIFE_HOURS: '24'
+          META_MAX_POOL_MATCHES: '30000'
+          META_POOL_FILE: data/match-pool.json
+          META_OUT_FILE: data/meta-latest.json
+      - name: Save 72h rolling match pool cache
+        if: ${{ !cancelled() && hashFiles('data/match-pool.json') != '' }}
+        uses: actions/cache/save@v4
+        with:
+          path: data/match-pool.json
+          key: meta-pool-v3-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Commit updated meta bundle
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/meta-{emerald-plus,diamond-plus,master-plus,latest}.json
+          if git diff --cached --quiet; then
+            echo "No meta updates."
+            exit 0
+          fi
+          git commit -m "chore(meta): update ranked TFT statistics"
+          git push
+          for file in meta-{emerald-plus,diamond-plus,master-plus,latest}.json; do
+            curl -fsS --max-time 15 "https://purge.jsdelivr.net/gh/dcdx758/starforge-tft-meta@main/data/$file" > /dev/null 2>&1 || true
+          done

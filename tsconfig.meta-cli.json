@@ -1,0 +1,22 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "outDir": "out/meta-cli",
+    "rootDir": ".",
+    "strict": true,
+    "skipLibCheck": true,
+    "isolatedModules": true,
+    "lib": ["ES2023"],
+    "types": ["node"]
+  },
+  "include": [
+    "scripts/sync-riot-meta.ts",
+    "src/shared/**/*.ts",
+    "src/core/tft/community-bundle.ts",
+    "src/core/tft/community-dragon.ts",
+    "src/core/tft/tencent-tft.ts",
+    "src/core/tft/meta-aggregator.ts"
+  ]
+}

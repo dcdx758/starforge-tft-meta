@@ -1,0 +1,14 @@
+{
+  "name": "starforge-tft-meta",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:meta-cli": "tsc -p tsconfig.meta-cli.json",
+    "sync:meta": "npm run build:meta-cli && node out/meta-cli/scripts/sync-riot-meta.js"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.4",
+    "typescript": "5.9.3"
+  }
+}

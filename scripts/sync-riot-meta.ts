@@ -1,0 +1,342 @@
+import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { dirname, resolve } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { META_RANKS, type TftStaticDataset, type CommunityCompBundleV1 } from '../src/shared/index.js'
+import { pathToFileURL } from 'node:url'
+import { parseCommunityDragonDataset, readCommunityDragonPatch } from '../src/core/tft/community-dragon.js'
+import { aggregateRiotMatches, extractPatchFromGameVersion, matchesForRank, RIOT_RANKS, type RiotMatchRecord, type RiotRankTier } from '../src/core/tft/meta-aggregator.js'
+
+type Region = 'asia' | 'americas' | 'europe' | 'sea'
+export const PLATFORM_TO_REGIONAL: Partial<Record<string, Region>> = {
+  kr: 'asia',
+  jp1: 'asia',
+  tw2: 'sea',
+  vn2: 'sea',
+  sg2: 'sea',
+  oc1: 'sea',
+  ph2: 'sea',
+  th2: 'sea',
+  na1: 'americas',
+  br1: 'americas',
+  la1: 'americas',
+  la2: 'americas',
+  euw1: 'europe',
+  eun1: 'europe',
+  tr1: 'europe',
+  ru: 'europe',
+}
+
+interface MatchPoolSnapshot {
+  setNumber: number
+  updatedAt: string
+  matches: RiotMatchRecord[]
+}
+
+export class RateLimiter {
+  private nextAllowedAt = 0
+  constructor(private readonly minIntervalMs: number) {}
+
+  async wait(): Promise<void> {
+    const now = Date.now()
+    const scheduled = Math.max(now, this.nextAllowedAt)
+    this.nextAllowedAt = scheduled + this.minIntervalMs
+    const delay = scheduled - now
+    if (delay > 0) {
+      await new Promise((r) => setTimeout(r, delay))
+    }
+  }
+}
+
+async function fetchJsonWithRetry<T>(
+  url: string,
+  apiKey: string,
+  limiter: RateLimiter,
+  retries = 3,
+): Promise<T | null> {
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    await limiter.wait()
+    const response = await fetch(url, {
+      headers: {
+        'X-Riot-Token': apiKey,
+        Accept: 'application/json',
+      },
+      signal: AbortSignal.timeout(8000),
+    }).catch(() => null)
+    if (!response || response.status >= 500) {
+      if (attempt === retries) throw new Error('Riot API 暂时不可用')
+      await new Promise((resolve) => setTimeout(resolve, 800 * 2 ** attempt))
+      continue
+    }
+    if (response.status === 429) {
+      const retryAfter = Number(response.headers.get('Retry-After'))
+      if (attempt === retries) throw new Error('Riot API 限流尚未解除')
+      const waitMs = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 60_000
+      await new Promise((resolve) => setTimeout(resolve, Math.max(1300, waitMs)))
+      continue
+    }
+    if (response.status === 404) return null
+    if (!response.ok) throw new Error('Riot API HTTP ' + response.status)
+    return (await response.json()) as T
+  }
+  return null
+}
+
+async function fetchLiveStaticDataset(): Promise<TftStaticDataset> {
+  const root = 'https://raw.communitydragon.org/'
+  const json = async (path: string) => {
+    const response = await fetch(root + path, { signal: AbortSignal.timeout(15_000) })
+    if (!response.ok) throw new Error('赛季库请求失败：HTTP ' + response.status)
+    return response.json()
+  }
+  const patch = readCommunityDragonPatch(await json('latest/content-metadata.json'))
+  const [data, planner] = await Promise.all([
+    json(patch + '/cdragon/tft/zh_cn.json'),
+    json(patch + '/plugins/rcp-be-lol-game-data/global/zh_cn/v1/tftchampions-teamplanner.json'),
+  ])
+  return parseCommunityDragonDataset(data, planner, patch)
+}
+
+async function atomicWriteUtf8(targetPath: string, text: string): Promise<void> {
+  await mkdir(dirname(targetPath), { recursive: true })
+  const temp = `${targetPath}.${randomUUID()}.tmp`
+  await writeFile(temp, text, { encoding: 'utf8', flag: 'wx' })
+  try {
+    await rename(temp, targetPath)
+  } catch (err) {
+    await rm(temp, { force: true }).catch(() => undefined)
+    throw err
+  }
+}
+
+async function loadMatchPool(poolPath: string): Promise<RiotMatchRecord[]> {
+  try {
+    const raw = await readFile(poolPath, 'utf8')
+    const parsed = JSON.parse(raw) as Partial<MatchPoolSnapshot> | RiotMatchRecord[]
+    if (Array.isArray(parsed)) return parsed
+    if (parsed && Array.isArray(parsed.matches)) return parsed.matches
+    return []
+  } catch {
+    return []
+  }
+}
+
+interface LeagueEntry { puuid?: string; leaguePoints?: number }
+
+export async function collectRankedPlayers(
+  platform: string,
+  limit: number,
+  rotation: number,
+  request: <T>(path: string) => Promise<T | null>,
+): Promise<Map<string, RiotRankTier>> {
+  const root = 'https://' + platform + '.api.riotgames.com/tft/league/v1/'
+  const players = new Map<string, RiotRankTier>()
+  const ingest = (entries: readonly LeagueEntry[], rank: RiotRankTier, count: number) => {
+    const ordered = entries.filter(({ puuid }) => typeof puuid === 'string' && !!puuid)
+      .sort((a, b) => (b.leaguePoints ?? 0) - (a.leaguePoints ?? 0))
+    const first = ordered.slice(0, 2)
+    const rest = ordered.slice(2)
+    const offset = rest.length ? rotation * Math.max(1, count - first.length) % rest.length : 0
+    for (const { puuid } of [...first, ...rest.slice(offset), ...rest.slice(0, offset)].slice(0, count)) {
+      if (puuid && !players.has(puuid)) players.set(puuid, rank)
+    }
+  }
+  for (const rank of ['challenger', 'grandmaster', 'master'] as const) {
+    const ladder = await request<{ entries?: LeagueEntry[] }>(root + rank + '?queue=RANKED_TFT')
+    ingest(ladder?.entries ?? [], rank, Math.ceil(limit / 9))
+  }
+  for (const rank of ['diamond', 'emerald'] as const) {
+    for (const division of ['I', 'II', 'III', 'IV']) {
+      const ladder = await request<LeagueEntry[]>(root + 'entries/' + rank.toUpperCase() + '/' + division + '?queue=RANKED_TFT&page=1')
+      ingest(ladder ?? [], rank, Math.ceil(limit / 12))
+    }
+  }
+  return players
+}
+
+export function highestSampleRank(existing: RiotRankTier | undefined, sampled: RiotRankTier): RiotRankTier {
+  return existing && RIOT_RANKS.indexOf(existing) >= RIOT_RANKS.indexOf(sampled) ? existing : sampled
+}
+
+export function encodeRankBundle(bundle: CommunityCompBundleV1): string {
+  const limit = 1024 * 1024
+  let result = JSON.stringify(bundle) + '\n'
+  if (Buffer.byteLength(result) < limit) return result
+  const build = <T extends { topItems: unknown[]; itemCombinations: unknown[]; partners: unknown[] }>(entry: T) =>
+    ({ ...entry, topItems: entry.topItems.slice(0, 4), itemCombinations: entry.itemCombinations.slice(0, 3),
+      partners: entry.partners.slice(0, 4) })
+  const payload = bundle.data
+  result = JSON.stringify({ ...bundle, data: { ...payload, championStats: payload.championStats?.map((entry) =>
+    ({ ...build(entry), stars: entry.stars.map(build) })), earlyBoardStats: payload.earlyBoardStats?.slice(0, 30) } }) + '\n'
+  if (Buffer.byteLength(result) >= limit) throw new Error('段位快照超过 1 MiB 上限')
+  return result
+}
+
+function envInt(key: string, fallback: number, min: number, max: number): number {
+  const value = Number(process.env[key] ?? fallback)
+  if (!Number.isInteger(value) || value < min || value > max) {
+    throw new Error(key + ' 需为 ' + min + ' 至 ' + max + ' 之间的整数')
+  }
+  return value
+}
+
+function compactMatch({ metadata, info, rankTier }: RiotMatchRecord): RiotMatchRecord {
+  return {
+    rankTier,
+    metadata: { match_id: metadata.match_id },
+    info: {
+      game_datetime: info.game_datetime, game_version: info.game_version, queue_id: info.queue_id,
+      tft_set_number: info.tft_set_number,
+      participants: info.participants.map(({ placement, units, traits }) => ({
+        placement,
+        units: (units ?? []).map(({ character_id, tier, itemNames }) => ({ character_id, tier, itemNames })),
+        traits: (traits ?? []).map(({ name, num_units, style, tier_current }) => ({ name, num_units, style, tier_current })),
+      })),
+    },
+  }
+}
+
+async function main(): Promise<void> {
+  const apiKey = process.env.RIOT_API_KEY?.trim()
+  if (!apiKey) {
+    console.error('缺少环境变量 RIOT_API_KEY。请先从 https://developer.riotgames.com/ 获取免费 API Key 后再执行。')
+    process.exit(1)
+  }
+
+  const platforms = (process.env.RIOT_REGIONS || 'kr,jp1,na1,br1,euw1,eun1,tw2,vn2')
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter((s) => !!PLATFORM_TO_REGIONAL[s])
+
+  if (!platforms.length) throw new Error('RIOT_REGIONS 没有受支持的区服')
+  const playersPerRegion = envInt('META_SAMPLE_PLAYERS', 72, 1, 250)
+  const matchesPerPlayer = envInt('META_MATCHES_PER_PLAYER', 20, 1, 100)
+  const windowHours = envInt('META_WINDOW_HOURS', 72, 1, 72)
+  const halfLifeHours = envInt('META_HALF_LIFE_HOURS', 24, 1, 72)
+  const maxPoolMatches = envInt('META_MAX_POOL_MATCHES', 30_000, 100, 30_000)
+  const newMatchesPerRegion = envInt('META_NEW_MATCHES_PER_REGION', 900, 1, 1800)
+  const outFile = resolve(process.env.META_OUT_FILE || 'data/meta-latest.json')
+  const poolFile = resolve(process.env.META_POOL_FILE || 'data/match-pool.json')
+
+  console.log(`[1/5] 正在拉取最新赛季静态数据库...`)
+  const dataset = await fetchLiveStaticDataset()
+  console.log(`      当前赛季: S${dataset.setNumber} (${dataset.patch}) · 棋子 ${dataset.champions.length} · 强化 ${dataset.augments.length}`)
+
+  const nowMs = Date.now()
+  const cutoffMs = nowMs - windowHours * 3_600_000
+  const existingRawPool = await loadMatchPool(poolFile)
+  function isCurrentRanked(match: RiotMatchRecord): boolean {
+    const info = match?.info
+    return !!match?.metadata?.match_id && info?.tft_set_number === dataset.setNumber &&
+      info.queue_id === 1100 && typeof info.game_datetime === 'number' &&
+      info.game_datetime >= cutoffMs && info.game_datetime <= nowMs &&
+      extractPatchFromGameVersion(info.game_version) === dataset.patch &&
+      Array.isArray(info.participants) && info.participants.length === 8
+  }
+
+  const poolById = new Map(existingRawPool.filter((match) => isCurrentRanked(match) && match.rankTier && RIOT_RANKS.includes(match.rankTier)).map((match) => [match.metadata.match_id, match]))
+  console.log('[2/5] 已载入有效滚动池：' + poolById.size + ' 场')
+  const platformGroups = new Map<Region, Set<string>>()
+  for (const platform of platforms) {
+    const region = PLATFORM_TO_REGIONAL[platform]!
+    const group = platformGroups.get(region) ?? new Set()
+    group.add(platform)
+    platformGroups.set(region, group)
+  }
+
+  let newFetchedCount = 0
+  const startTime = Math.floor(cutoffMs / 1000)
+  const rotation = Math.floor(nowMs / 3_600_000)
+  console.log('[3/5] 采样翡翠至王者：' + platforms.join(', '))
+  const fetchedDetails = new Set<string>()
+  const collected = await Promise.allSettled([...platformGroups].map(async ([region, group]) => {
+    const matchesLimiter = new RateLimiter(1300)
+    const ids = new Map<string, RiotRankTier>()
+    for (const platform of group) {
+      const ladderLimiter = new RateLimiter(1300)
+      let players: Map<string, RiotRankTier>
+      try {
+        players = await collectRankedPlayers(platform, playersPerRegion, rotation,
+          (url) => fetchJsonWithRetry(url, apiKey, ladderLimiter))
+      } catch (error) {
+        console.warn(platform + ' 榜单读取失败：', error)
+        continue
+      }
+      for (const [puuid, rank] of players) {
+        const matchList = await fetchJsonWithRetry<string[]>(
+          'https://' + region + '.api.riotgames.com/tft/match/v1/matches/by-puuid/' + encodeURIComponent(puuid) +
+            '/ids?startTime=' + startTime + '&count=' + matchesPerPlayer,
+          apiKey, matchesLimiter,
+        )
+        for (const id of matchList ?? []) {
+          const existing = poolById.get(id)
+          if (existing) existing.rankTier = highestSampleRank(existing.rankTier, rank)
+          else ids.set(id, highestSampleRank(ids.get(id), rank))
+        }
+      }
+    }
+    console.log('[4/5] ' + region + '：候选新对局 ' + ids.size + ' 场')
+    // Balance requests among platforms sharing a host instead of exhausting the
+    // detail budget on the first platform inserted into the set.
+    const queues = new Map<string, string[]>()
+    for (const [id, rank] of ids) {
+      const platform = id.split('_', 1)[0] + '/' + rank
+      const queue = queues.get(platform) ?? []
+      queue.push(id)
+      queues.set(platform, queue)
+    }
+    let fetched = 0
+    for (let rank = 0; fetched < newMatchesPerRegion; rank++) {
+      const batch = [...queues.values()].flatMap((queue) => queue[rank] ?? [])
+      if (!batch.length) break
+      for (const matchId of batch) {
+        if (fetched++ >= newMatchesPerRegion) break
+        if (poolById.has(matchId) || fetchedDetails.has(matchId)) continue
+        fetchedDetails.add(matchId)
+        const match = await fetchJsonWithRetry<RiotMatchRecord>(
+          'https://' + region + '.api.riotgames.com/tft/match/v1/matches/' + encodeURIComponent(matchId),
+          apiKey, matchesLimiter,
+        )
+        if (!match || !isCurrentRanked(match)) continue
+        poolById.set(matchId, { ...match, rankTier: ids.get(matchId) })
+        newFetchedCount++
+      }
+    }
+  }))
+  for (const result of collected) if (result.status === 'rejected') console.warn('部分区服采样失败：', result.reason)
+  if (collected.every((result) => result.status === 'rejected')) throw new Error('所有区服采样失败')
+  
+  const rolledMatches = [...poolById.values()]
+    .sort((a, b) => (b.info?.game_datetime ?? 0) - (a.info?.game_datetime ?? 0))
+    .slice(0, maxPoolMatches)
+
+  const poolSnapshot: MatchPoolSnapshot = {
+    setNumber: dataset.setNumber,
+    updatedAt: new Date(nowMs).toISOString(),
+    matches: rolledMatches.map(compactMatch),
+  }
+  await atomicWriteUtf8(poolFile, JSON.stringify(poolSnapshot))
+
+  console.log('[5/5] 新增 ' + newFetchedCount + ' 场，滚动池共 ' + rolledMatches.length + ' 场')
+  if (!newFetchedCount) throw new Error('本轮没有新增当前补丁排位样本，保留已发布快照')
+  const outputs = META_RANKS.map(({ id, file }) => {
+    const matches = matchesForRank(rolledMatches, id)
+    const bundle = aggregateRiotMatches(matches, {
+      dataset, rank: id, targetPatch: dataset.patch, nowIso: new Date(nowMs).toISOString(),
+      minCompSamples: envInt('META_MIN_COMP_SAMPLES', 12, 3, 200),
+      maxComps: envInt('META_MAX_COMPS', 64, 40, 80),
+      windowHours, halfLifeHours,
+      maxPerPrimaryTrait: envInt('META_MAX_PER_TRAIT', 8, 4, 20),
+    })
+    if (!bundle.data.comps.length) throw new Error(file + ' 有效样本不足，保留已发布快照')
+    console.log(file + ' · ' + matches.length + ' 场 · ' + bundle.data.comps.length + ' 套阵容')
+    return { file: resolve(dirname(outFile), file), content: encodeRankBundle(bundle) }
+  })
+  for (const { file, content } of outputs) await atomicWriteUtf8(file, content)
+  await atomicWriteUtf8(outFile, outputs[0].content)
+
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) void main().catch((err) => {
+  console.error('同步失败:', err)
+  process.exit(1)
+})
