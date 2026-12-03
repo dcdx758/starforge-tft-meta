@@ -3,41 +3,81 @@ import { parseTencentTftDataset } from './tencent-tft.js'
 
 export const RIOT_TFT_LAUNCH_SCOPE = { setNumber: 19, patch: '19.1' } satisfies LibraryScope
 export const RIOT_TFT_LAUNCH_FROM = Date.parse('2026-12-01T00:00:00Z')
-// Match-v1 returned a placeholder during the Unreal launch. Only this release
-// window can be attributed to 19.1 without a version number in the match.
+// Riot's placeholder only identifies the initial patch within its release window.
 export const RIOT_TFT_LAUNCH_UNTIL = Date.parse('2026-12-04T00:00:00Z')
 const catalogVersion = '16.23.1'
-const catalogRoot = `https://ddragon.leagueoflegends.com/cdn/${catalogVersion}/data/zh_CN/`
+const catalogRoot = 'https://ddragon.leagueoflegends.com/cdn/' + catalogVersion + '/data/zh_CN/'
 
-function catalogIds(raw: unknown): Set<string> {
-  const file = raw as { version?: string; data?: Record<string, { id?: unknown }> } | null
-  return new Set(file?.version === catalogVersion ? Object.values(file.data ?? {}).flatMap(({ id }) =>
-    typeof id === 'string' ? id : []) : [])
+interface RiotEntry {
+  id: string
+  name: string
+  cost?: number
+  tier?: number
+  description?: string
+  image?: { icon?: string; full?: string; group?: string }
+}
+
+function catalogRows(raw: unknown): RiotEntry[] {
+  const file = raw as { version?: string; data?: Record<string, RiotEntry> } | null
+  return file?.version === catalogVersion ? Object.values(file.data ?? {}).filter((entry) =>
+    typeof entry?.name === 'string' && typeof entry.id === 'string' && /^[\w.-]{1,128}$/.test(entry.id)) : []
+}
+
+function imagePath(entry: RiotEntry, name: string | undefined): string | undefined {
+  const group = entry.image?.group ?? ''
+  return name && /^tft-[a-z-]+$/.test(group) && /^[\w.-]+\.png$/i.test(name) ?
+    ['ddragon', catalogVersion, 'img', group, name].join('/') : undefined
 }
 
 export async function loadRiotTftLaunchCatalog(
   downloadRiot: (url: string) => Promise<unknown>,
   downloadStatic: (path: string) => Promise<unknown>,
 ): Promise<TftStaticDataset> {
-  const [champions, traits, chess, race, job, equip, hex] = await Promise.all([
-    downloadRiot(catalogRoot + 'tft-champion.json'), downloadRiot(catalogRoot + 'tft-trait.json'),
-    ...['chess', 'race', 'job', 'equip', 'hex'].map((name) => downloadStatic(`js/${name}.js`)),
+  const [official, extras] = await Promise.all([
+    Promise.all(['champion', 'trait', 'item', 'augments'].map(async (name) =>
+      catalogRows(await downloadRiot(catalogRoot + 'tft-' + name + '.json')))),
+    Promise.all(['chess', 'race', 'job', 'equip', 'hex'].map((name) =>
+      downloadStatic('js/' + name + '.js').catch(() => null))),
   ])
-  const staticData = parseTencentTftDataset(chess, race, job, equip, hex)
-  const activeChampions = catalogIds(champions)
-  const activeTraits = catalogIds(traits)
-  if (!activeChampions.has('DA_19_Ahri') || !activeTraits.has('DA_Arcanist19') ||
-      staticData.setNumber !== RIOT_TFT_LAUNCH_SCOPE.setNumber || staticData.patch !== '16.23') {
-    throw new Error('S19.1 官方静态资源与已知首发补丁不一致')
-  }
-  const roster = staticData.champions.filter(({ id }) => activeChampions.has(id))
-  const synergies = staticData.traits.filter(({ id }) => activeTraits.has(id))
-  if (roster.length < activeChampions.size * 0.8 || synergies.length < activeTraits.size * 0.8) {
-    throw new Error('S19.1 静态赛季库未能匹配足够多的 Riot 原生 ID')
-  }
-  const rosterIds = new Set(roster.map(({ id }) => id))
-  return { ...staticData, ...RIOT_TFT_LAUNCH_SCOPE, champions: roster, traits: synergies,
-    teamPlannerMap: { ...staticData.teamPlannerMap,
-      entries: staticData.teamPlannerMap.entries.filter(({ championId }) => rosterIds.has(championId)) },
+  const [champions, traits, items, augments] = official
+  if (!champions.some(({ id }) => id === 'DA_19_Ahri') || !traits.some(({ id }) => id === 'DA_Arcanist19') ||
+      !items.length || !augments.length) throw new Error('S19.1 Riot 官方静态资源不完整')
+  const [chess, race, job, equip, hex] = extras
+  const supplemental = (() => {
+    try {
+      const staticData = parseTencentTftDataset(chess, race, job, equip, hex ?? { data: augments.map((entry) => ({
+        augments: entry.id, name: entry.name, description: entry.description,
+      })) })
+      return staticData.setNumber === RIOT_TFT_LAUNCH_SCOPE.setNumber && staticData.patch === '16.23' ? staticData : null
+    } catch {
+      return null
+    }
+  })()
+  const byId = <T extends { id: string }>(entries: T[] = []) => new Map(entries.map((entry) => [entry.id, entry]))
+  const extraChampions = byId(supplemental?.champions)
+  const extraTraits = byId(supplemental?.traits)
+  const extraItems = byId(supplemental?.items)
+  const extraAugments = byId(supplemental?.augments)
+  const activeChampions = new Set(champions.map(({ id }) => id))
+  return {
+    ...RIOT_TFT_LAUNCH_SCOPE, locale: 'zh_cn',
+    champions: champions.flatMap((entry) => {
+      const cost = entry.cost ?? entry.tier ?? 0
+      if (!Number.isInteger(cost) || cost < 1 || cost > 10) return []
+      const extra = extraChampions.get(entry.id)
+      return [extra ?? { id: entry.id, apiName: entry.id, name: entry.name, cost, traits: [],
+        iconPath: imagePath(entry, entry.image?.icon), artPath: imagePath(entry, entry.image?.full) }]
+    }),
+    traits: traits.map((entry) => extraTraits.get(entry.id) ?? { id: entry.id, apiName: entry.id,
+      name: entry.name, breakpoints: [], iconPath: imagePath(entry, entry.image?.full) }),
+    items: items.map((entry) => extraItems.get(entry.id) ?? { id: entry.id, apiName: entry.id,
+      name: entry.name, isComponent: entry.id.startsWith('DA_Component_'), iconPath: imagePath(entry, entry.image?.full) }),
+    augments: augments.map((entry) => {
+      const extra = extraAugments.get(entry.id)
+      return { ...extra, id: entry.id, apiName: entry.id, name: extra?.name ?? entry.name,
+        description: extra?.description ?? entry.description, iconPath: extra?.iconPath ?? imagePath(entry, entry.image?.full) }
+    }),
+    teamPlannerMap: { setName: 'TFTSet19',
+      entries: supplemental?.teamPlannerMap.entries.filter(({ championId }) => activeChampions.has(championId)) ?? [] },
   }
 }
