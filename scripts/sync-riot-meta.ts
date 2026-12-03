@@ -4,7 +4,8 @@ import { randomUUID } from 'node:crypto'
 import { META_RANKS, type TftStaticDataset, type CommunityCompBundleV1 } from '../src/shared/index.js'
 import { pathToFileURL } from 'node:url'
 import { parseCommunityDragonDataset, readCommunityDragonPatch } from '../src/core/tft/community-dragon.js'
-import { aggregateRiotMatches, extractPatchFromGameVersion, matchesForRank, RIOT_RANKS, type RiotMatchRecord, type RiotRankTier } from '../src/core/tft/meta-aggregator.js'
+import { aggregateRiotMatches, matchesRiotPatch, matchesForRank, RIOT_RANKS, type RiotMatchRecord, type RiotRankTier } from '../src/core/tft/meta-aggregator.js'
+import { loadRiotTftLaunchCatalog, RIOT_TFT_LAUNCH_SCOPE } from '../src/core/tft/riot-tft-launch.js'
 
 type Region = 'asia' | 'americas' | 'europe' | 'sea'
 export const PLATFORM_TO_REGIONAL: Partial<Record<string, Region>> = {
@@ -83,17 +84,21 @@ async function fetchJsonWithRetry<T>(
 
 async function fetchLiveStaticDataset(): Promise<TftStaticDataset> {
   const root = 'https://raw.communitydragon.org/'
-  const json = async (path: string) => {
-    const response = await fetch(root + path, { signal: AbortSignal.timeout(15_000) })
+  const json = async (url: string) => {
+    const response = await fetch(url, { signal: AbortSignal.timeout(15_000) })
     if (!response.ok) throw new Error('赛季库请求失败：HTTP ' + response.status)
     return response.json()
   }
-  const patch = readCommunityDragonPatch(await json('latest/content-metadata.json'))
-  const [data, planner] = await Promise.all([
-    json(patch + '/cdragon/tft/zh_cn.json'),
-    json(patch + '/plugins/rcp-be-lol-game-data/global/zh_cn/v1/tftchampions-teamplanner.json'),
-  ])
-  return parseCommunityDragonDataset(data, planner, patch)
+  const legacy = await (async () => {
+    const patch = readCommunityDragonPatch(await json(root + 'latest/content-metadata.json'))
+    const [data, planner] = await Promise.all([
+      json(root + patch + '/cdragon/tft/zh_cn.json'),
+      json(root + patch + '/plugins/rcp-be-lol-game-data/global/zh_cn/v1/tftchampions-teamplanner.json'),
+    ])
+    return parseCommunityDragonDataset(data, planner, patch)
+  })().catch(() => undefined)
+  if (legacy && legacy.setNumber >= RIOT_TFT_LAUNCH_SCOPE.setNumber) return legacy
+  return loadRiotTftLaunchCatalog(json, (path) => json('https://game.gtimg.cn/images/lol/act/img/tft/' + path))
 }
 
 async function atomicWriteUtf8(targetPath: string, text: string): Promise<void> {
@@ -229,7 +234,7 @@ async function main(): Promise<void> {
     return !!match?.metadata?.match_id && info?.tft_set_number === dataset.setNumber &&
       info.queue_id === 1100 && typeof info.game_datetime === 'number' &&
       info.game_datetime >= cutoffMs && info.game_datetime <= nowMs &&
-      extractPatchFromGameVersion(info.game_version) === dataset.patch &&
+      matchesRiotPatch(info, dataset) &&
       Array.isArray(info.participants) && info.participants.length === 8
   }
 

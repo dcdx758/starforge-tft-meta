@@ -1,5 +1,6 @@
 import type {
   CommunityCompBundleV1,
+  LibraryScope,
   MetaRank,
   TftBoardUnit,
   TftBoardStatsStage,
@@ -9,6 +10,7 @@ import type {
 import { parseCommunityBundle } from './community-bundle.js'
 import { MetaStatistics } from './meta-statistics.js'
 import { calculateTraits } from './trait-calculator.js'
+import { RIOT_TFT_LAUNCH_FROM, RIOT_TFT_LAUNCH_SCOPE, RIOT_TFT_LAUNCH_UNTIL } from './riot-tft-launch.js'
 
 export interface RiotMatchUnit {
   character_id: string
@@ -112,6 +114,15 @@ export function extractPatchFromGameVersion(version?: string): string | null {
   if (!version) return null
   const m = /(\d{1,3}\.\d{1,3})/.exec(version)
   return m ? m[1] : null
+}
+
+export function matchesRiotPatch(info: RiotMatchRecord['info'], scope: LibraryScope): boolean {
+  if (info.tft_set_number !== scope.setNumber) return false
+  const patch = extractPatchFromGameVersion(info.game_version)
+  if (patch !== null) return patch === scope.patch
+  return scope.setNumber === RIOT_TFT_LAUNCH_SCOPE.setNumber && scope.patch === RIOT_TFT_LAUNCH_SCOPE.patch &&
+    info.game_version?.trim() === 'TFT Unreal Version ?.?.?.?' && typeof info.game_datetime === 'number' &&
+    info.game_datetime >= RIOT_TFT_LAUNCH_FROM && info.game_datetime < RIOT_TFT_LAUNCH_UNTIL
 }
 
 function safeId(raw: string): string {
@@ -389,8 +400,9 @@ export function aggregateRiotMatches(
     dataset.patch
 
   const filteredMatches = validMatches.filter(({ match }) => {
+    if (targetPatch) return matchesRiotPatch(match.info, { setNumber: targetSetNumber, patch: targetPatch })
     const p = extractPatchFromGameVersion(match.info?.game_version)
-    return p === dominantPatch || (!p && !targetPatch)
+    return !p || p === dominantPatch
   })
 
   const entries: NormalizedEntry[] = []
