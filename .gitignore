@@ -1,0 +1,6 @@
+node_modules/
+out/
+data/match-pool.json
+package-lock.json
+*.tmp
+.env*
