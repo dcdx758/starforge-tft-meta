@@ -85,9 +85,16 @@ async function fetchJsonWithRetry<T>(
 async function fetchLiveStaticDataset(): Promise<TftStaticDataset> {
   const root = 'https://raw.communitydragon.org/'
   const json = async (url: string) => {
-    const response = await fetch(url, { signal: AbortSignal.timeout(15_000) })
-    if (!response.ok) throw new Error('赛季库请求失败：HTTP ' + response.status)
-    return response.json()
+    let status: number | undefined
+    for (const delay of [0, 800, 1800]) {
+      if (delay) await new Promise((resolve) => setTimeout(resolve, delay))
+      const response = await fetch(url, { signal: AbortSignal.timeout(15_000) }).catch(() => null)
+      if (response?.ok) return response.json()
+      status = response?.status
+      if (status && status < 500 && status !== 429) break
+    }
+    const source = new URL(url)
+    throw new Error(`赛季库请求失败：${source.hostname}${source.pathname}（${status ?? '连接超时'}）`)
   }
   const legacy = await (async () => {
     const patch = readCommunityDragonPatch(await json(root + 'latest/content-metadata.json'))
