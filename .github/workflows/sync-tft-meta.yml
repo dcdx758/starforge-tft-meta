@@ -32,24 +32,44 @@ jobs:
           restore-keys: |
             meta-pool-v3-
       - run: npm install --ignore-scripts --no-audit
-      - run: npm run sync:meta
+      - name: Probe current Riot match scope
+        run: |
+          node --input-type=module <<'NODE'
+          import { readFile, writeFile } from 'node:fs/promises'
+          const name = 'scripts/sync-riot-meta.ts'
+          let source = await readFile(name, 'utf8')
+          source = source.replace("        if (!match || !isCurrentRanked(match)) continue", `        if (match && fetched <= 2) {
+                    const info = match.info
+                    console.log('Scope probe', JSON.stringify({
+                      region, set: info?.tft_set_number, setName: info?.tft_set_core_name, queue: info?.queue_id,
+                      version: info?.game_version, started: info?.game_datetime, boards: info?.participants?.length,
+                      units: info?.participants?.[0]?.units?.slice(0, 5).map((unit: RiotMatchRecord['info']['participants'][number]['units'][number]) => unit.character_id),
+                      fields: Object.keys(info ?? {}),
+                    }))
+                  }
+                  if (!match || !isCurrentRanked(match)) continue`)
+          await writeFile(name, source)
+          NODE
+          npm run sync:meta
         env:
           RIOT_API_KEY: ${{ secrets.RIOT_API_KEY }}
           RIOT_REGIONS: kr,jp1,na1,br1,euw1,eun1,tw2,vn2
-          META_SAMPLE_PLAYERS: '72'
-          META_MATCHES_PER_PLAYER: '20'
+          META_SAMPLE_PLAYERS: '3'
+          META_MATCHES_PER_PLAYER: '4'
+          META_NEW_MATCHES_PER_REGION: '5'
           META_WINDOW_HOURS: '72'
           META_HALF_LIFE_HOURS: '24'
           META_MAX_POOL_MATCHES: '30000'
           META_POOL_FILE: data/match-pool.json
           META_OUT_FILE: data/meta-latest.json
       - name: Save 72h rolling match pool cache
-        if: ${{ !cancelled() && hashFiles('data/match-pool.json') != '' }}
+        if: ${{ false }}
         uses: actions/cache/save@v4
         with:
           path: data/match-pool.json
           key: meta-pool-v3-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Commit updated meta bundle
+        if: ${{ false }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
