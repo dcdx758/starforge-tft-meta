@@ -43,6 +43,7 @@ jobs:
           META_HALF_LIFE_HOURS: '24'
           META_MAX_POOL_MATCHES: '30000'
           META_POOL_FILE: data/match-pool.json
+          META_AGGREGATE_ONLY: 'true'
           META_OUT_FILE: data/meta-latest.json
       - name: Save 72h rolling match pool cache
         if: ${{ !cancelled() && hashFiles('data/match-pool.json') != '' }}
