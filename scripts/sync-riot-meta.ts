@@ -272,6 +272,7 @@ async function main(): Promise<void> {
   }
 
   let newFetchedCount = 0
+  const promotedMatchIds = new Set<string>()
   const startTime = Math.floor(cutoffMs / 1000)
   const rotation = Math.floor(nowMs / 3_600_000)
   console.log('[3/5] 采样翡翠至王者：' + platforms.join(', '))
@@ -299,8 +300,15 @@ async function main(): Promise<void> {
         )
         for (const id of matchList ?? []) {
           const existing = poolById.get(id)
-          if (existing) existing.rankTier = highestSampleRank(existing.rankTier, rank)
-          else ids.set(id, highestSampleRank(ids.get(id), rank))
+          if (!existing) {
+            ids.set(id, highestSampleRank(ids.get(id), rank))
+            continue
+          }
+          const highestRank = highestSampleRank(existing.rankTier, rank)
+          if (highestRank !== existing.rankTier) {
+            existing.rankTier = highestRank
+            promotedMatchIds.add(id)
+          }
         }
       }
     }
@@ -346,8 +354,12 @@ async function main(): Promise<void> {
   }
   await atomicWriteUtf8(poolFile, JSON.stringify(poolSnapshot))
 
-  console.log('[5/5] 新增 ' + newFetchedCount + ' 场，滚动池共 ' + rolledMatches.length + ' 场')
-  if (!newFetchedCount && !aggregateOnly) throw new Error('本轮没有新增当前补丁排位样本，保留已发布快照')
+  console.log('[5/5] 新增 ' + newFetchedCount + ' 场，段位上调 ' + promotedMatchIds.size + ' 场，滚动池共 ' + rolledMatches.length + ' 场')
+  if (!rolledMatches.length) throw new Error('没有可聚合的当前补丁排位样本，保留已发布快照')
+  if (!newFetchedCount && !promotedMatchIds.size && !aggregateOnly) {
+    console.log('本轮样本无更新，保留已发布快照')
+    return
+  }
   const outputs = META_RANKS.flatMap(({ id, file }) => {
     const matches = matchesForRank(rolledMatches, id)
     if (!matches.length) {
