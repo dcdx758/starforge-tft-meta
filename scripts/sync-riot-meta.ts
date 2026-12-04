@@ -5,7 +5,7 @@ import { META_RANKS, type TftStaticDataset, type CommunityCompBundleV1 } from '.
 import { pathToFileURL } from 'node:url'
 import { parseCommunityDragonDataset, readCommunityDragonPatch } from '../src/core/tft/community-dragon.js'
 import { aggregateRiotMatches, matchesRiotPatch, matchesForRank, RIOT_RANKS, type RiotMatchRecord, type RiotRankTier } from '../src/core/tft/meta-aggregator.js'
-import { loadRiotTftLaunchCatalog, RIOT_TFT_LAUNCH_SCOPE } from '../src/core/tft/riot-tft-launch.js'
+import { latestPublishedTftPatch, loadRiotTftLaunchCatalog, RIOT_TFT_LAUNCH_SCOPE, RIOT_TFT_PATCH_NOTES } from '../src/core/tft/riot-tft-launch.js'
 
 type Region = 'asia' | 'americas' | 'europe' | 'sea'
 export const PLATFORM_TO_REGIONAL: Partial<Record<string, Region>> = {
@@ -108,6 +108,15 @@ async function fetchLiveStaticDataset(): Promise<TftStaticDataset> {
   return loadRiotTftLaunchCatalog(json, (path) => json('https://game.gtimg.cn/images/lol/act/img/tft/' + path))
 }
 
+async function latestOfficialTftPatch(): Promise<string | null> {
+  try {
+    const response = await fetch(RIOT_TFT_PATCH_NOTES, { signal: AbortSignal.timeout(10_000) })
+    return response.ok ? latestPublishedTftPatch(await response.text()) : null
+  } catch {
+    return null
+  }
+}
+
 async function atomicWriteUtf8(targetPath: string, text: string): Promise<void> {
   await mkdir(dirname(targetPath), { recursive: true })
   const temp = `${targetPath}.${randomUUID()}.tmp`
@@ -139,6 +148,7 @@ export async function collectRankedPlayers(
   limit: number,
   rotation: number,
   request: <T>(path: string) => Promise<T | null>,
+  masterOnly = false,
 ): Promise<Map<string, RiotRankTier>> {
   const root = 'https://' + platform + '.api.riotgames.com/tft/league/v1/'
   const players = new Map<string, RiotRankTier>()
@@ -154,8 +164,9 @@ export async function collectRankedPlayers(
   }
   for (const rank of ['challenger', 'grandmaster', 'master'] as const) {
     const ladder = await request<{ entries?: LeagueEntry[] }>(root + rank + '?queue=RANKED_TFT')
-    ingest(ladder?.entries ?? [], rank, Math.ceil(limit / 9))
+    ingest(ladder?.entries ?? [], rank, Math.ceil(limit / (masterOnly ? 3 : 9)))
   }
+  if (masterOnly) return players
   for (const rank of ['diamond', 'emerald'] as const) {
     for (const division of ['I', 'II', 'III', 'IV']) {
       const ladder = await request<LeagueEntry[]>(root + 'entries/' + rank.toUpperCase() + '/' + division + '?queue=RANKED_TFT&page=1')
@@ -227,6 +238,7 @@ async function main(): Promise<void> {
   const maxPoolMatches = envInt('META_MAX_POOL_MATCHES', 30_000, 100, 30_000)
   const newMatchesPerRegion = envInt('META_NEW_MATCHES_PER_REGION', 900, 1, 1800)
   const aggregateOnly = process.env.META_AGGREGATE_ONLY === 'true'
+  const masterOnly = process.env.META_MASTER_ONLY === 'true'
   const outFile = resolve(process.env.META_OUT_FILE || 'data/meta-latest.json')
   const poolFile = resolve(process.env.META_POOL_FILE || 'data/match-pool.json')
 
@@ -235,6 +247,9 @@ async function main(): Promise<void> {
   console.log(`      当前赛季: S${dataset.setNumber} (${dataset.patch}) · 棋子 ${dataset.champions.length} · 强化 ${dataset.augments.length}`)
 
   const nowMs = Date.now()
+  const officialPatch = !aggregateOnly && dataset.setNumber === RIOT_TFT_LAUNCH_SCOPE.setNumber ? await latestOfficialTftPatch() : null
+  const launchPatchConfirmedUntil = officialPatch === RIOT_TFT_LAUNCH_SCOPE.patch ? nowMs : undefined
+  if (officialPatch) console.log('Riot 已公告的最新 TFT 补丁：' + officialPatch)
   const cutoffMs = nowMs - windowHours * 3_600_000
   const existingRawPool = await loadMatchPool(poolFile)
   function isCurrentRanked(match: RiotMatchRecord): boolean {
@@ -242,7 +257,7 @@ async function main(): Promise<void> {
     return !!match?.metadata?.match_id && info?.tft_set_number === dataset.setNumber &&
       info.queue_id === 1100 && typeof info.game_datetime === 'number' &&
       info.game_datetime >= cutoffMs && info.game_datetime <= nowMs &&
-      matchesRiotPatch(info, dataset) &&
+      matchesRiotPatch(info, dataset, launchPatchConfirmedUntil) &&
       Array.isArray(info.participants) && info.participants.length === 8
   }
 
@@ -264,17 +279,19 @@ async function main(): Promise<void> {
   const collected = aggregateOnly ? [] : await Promise.allSettled([...platformGroups].map(async ([region, group]) => {
     const matchesLimiter = new RateLimiter(1300)
     const ids = new Map<string, RiotRankTier>()
+    const playerCounts: Partial<Record<RiotRankTier, number>> = {}
     for (const platform of group) {
       const ladderLimiter = new RateLimiter(1300)
       let players: Map<string, RiotRankTier>
       try {
         players = await collectRankedPlayers(platform, playersPerRegion, rotation,
-          (url) => fetchJsonWithRetry(url, apiKey, ladderLimiter))
+          (url) => fetchJsonWithRetry(url, apiKey, ladderLimiter), masterOnly)
       } catch (error) {
         console.warn(platform + ' 榜单读取失败：', error)
         continue
       }
       for (const [puuid, rank] of players) {
+        playerCounts[rank] = (playerCounts[rank] ?? 0) + 1
         const matchList = await fetchJsonWithRetry<string[]>(
           'https://' + region + '.api.riotgames.com/tft/match/v1/matches/by-puuid/' + encodeURIComponent(puuid) +
             '/ids?startTime=' + startTime + '&count=' + matchesPerPlayer,
@@ -287,7 +304,7 @@ async function main(): Promise<void> {
         }
       }
     }
-    console.log('[4/5] ' + region + '：候选新对局 ' + ids.size + ' 场')
+    console.log('[4/5] ' + region + '：候选新对局 ' + ids.size + ' 场 · 分层采样人数 ' + JSON.stringify(playerCounts))
     // Balance requests among platforms sharing a host instead of exhausting the
     // detail budget on the first platform inserted into the set.
     const queues = new Map<string, string[]>()
@@ -338,7 +355,7 @@ async function main(): Promise<void> {
       return []
     }
     const bundle = aggregateRiotMatches(matches, {
-      dataset, rank: id, targetPatch: dataset.patch, nowIso: new Date(nowMs).toISOString(),
+      dataset, rank: id, targetPatch: dataset.patch, launchPatchConfirmedUntil, nowIso: new Date(nowMs).toISOString(),
       minCompSamples: Math.min(envInt('META_MIN_COMP_SAMPLES', 12, 3, 200), Math.max(3, Math.ceil(matches.length / 20))),
       maxComps: envInt('META_MAX_COMPS', 64, 40, 80),
       windowHours, halfLifeHours,
