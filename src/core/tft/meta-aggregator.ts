@@ -62,6 +62,8 @@ export interface AggregateOptions {
   rank?: MetaRank
   targetSetNumber?: number
   targetPatch?: string
+  /** Exclusive upper timestamp, when the official patch notes have confirmed the launch patch. */
+  launchPatchConfirmedUntil?: number
   minCompSamples?: number
   maxComps?: number
   /** Rolling lookback window in hours when `info.game_datetime` is present (default 72). */
@@ -116,13 +118,13 @@ export function extractPatchFromGameVersion(version?: string): string | null {
   return m ? m[1] : null
 }
 
-export function matchesRiotPatch(info: RiotMatchRecord['info'], scope: LibraryScope): boolean {
+export function matchesRiotPatch(info: RiotMatchRecord['info'], scope: LibraryScope, confirmedUntil = RIOT_TFT_LAUNCH_UNTIL): boolean {
   if (info.tft_set_number !== scope.setNumber) return false
   const patch = extractPatchFromGameVersion(info.game_version)
   if (patch !== null) return patch === scope.patch
   return scope.setNumber === RIOT_TFT_LAUNCH_SCOPE.setNumber && scope.patch === RIOT_TFT_LAUNCH_SCOPE.patch &&
     info.game_version?.trim() === 'TFT Unreal Version ?.?.?.?' && typeof info.game_datetime === 'number' &&
-    info.game_datetime >= RIOT_TFT_LAUNCH_FROM && info.game_datetime < RIOT_TFT_LAUNCH_UNTIL
+    info.game_datetime >= RIOT_TFT_LAUNCH_FROM && info.game_datetime < confirmedUntil
 }
 
 function safeId(raw: string): string {
@@ -349,6 +351,7 @@ export function aggregateRiotMatches(
     dataset,
     targetSetNumber = dataset.setNumber,
     targetPatch,
+    launchPatchConfirmedUntil,
     minCompSamples = 3,
     maxComps = 64,
     rank,
@@ -400,7 +403,7 @@ export function aggregateRiotMatches(
     dataset.patch
 
   const filteredMatches = validMatches.filter(({ match }) => {
-    if (targetPatch) return matchesRiotPatch(match.info, { setNumber: targetSetNumber, patch: targetPatch })
+    if (targetPatch) return matchesRiotPatch(match.info, { setNumber: targetSetNumber, patch: targetPatch }, launchPatchConfirmedUntil)
     const p = extractPatchFromGameVersion(match.info?.game_version)
     return !p || p === dominantPatch
   })
