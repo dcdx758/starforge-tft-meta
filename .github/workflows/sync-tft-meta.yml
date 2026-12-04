@@ -37,13 +37,14 @@ jobs:
         env:
           RIOT_API_KEY: ${{ secrets.RIOT_API_KEY }}
           RIOT_REGIONS: kr,jp1,na1,br1,euw1,eun1,tw2,vn2
-          META_SAMPLE_PLAYERS: '72'
+          META_SAMPLE_PLAYERS: '120'
+          META_MASTER_ONLY: 'true'
+          META_NEW_MATCHES_PER_REGION: '120'
           META_MATCHES_PER_PLAYER: '20'
           META_WINDOW_HOURS: '72'
           META_HALF_LIFE_HOURS: '24'
           META_MAX_POOL_MATCHES: '30000'
           META_POOL_FILE: data/match-pool.json
-          META_AGGREGATE_ONLY: 'true'
           META_OUT_FILE: data/meta-latest.json
       - name: Save 72h rolling match pool cache
         if: ${{ !cancelled() && hashFiles('data/match-pool.json') != '' }}
