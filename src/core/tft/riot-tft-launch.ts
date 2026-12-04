@@ -5,8 +5,19 @@ export const RIOT_TFT_LAUNCH_SCOPE = { setNumber: 19, patch: '19.1' } satisfies 
 export const RIOT_TFT_LAUNCH_FROM = Date.parse('2026-12-01T00:00:00Z')
 // Riot's placeholder only identifies the initial patch within its release window.
 export const RIOT_TFT_LAUNCH_UNTIL = Date.parse('2026-12-04T00:00:00Z')
+export const RIOT_TFT_PATCH_NOTES = 'https://teamfighttactics.leagueoflegends.com/en-us/news/tags/patch-notes/'
 const catalogVersion = '16.23.1'
 const catalogRoot = 'https://ddragon.leagueoflegends.com/cdn/' + catalogVersion + '/data/zh_CN/'
+
+export function latestPublishedTftPatch(html: string): string | null {
+  let latest: [number, number] | undefined
+  for (const [, , majorText, minorText] of html.matchAll(/href=(["'])(?:https:\/\/teamfighttactics\.leagueoflegends\.com)?\/en-us\/news\/game-updates\/teamfight-tactics-patch-(\d+)-(\d+)\/?\1/gi)) {
+    const major = Number(majorText)
+    const minor = Number(minorText)
+    if (!latest || major > latest[0] || (major === latest[0] && minor > latest[1])) latest = [major, minor]
+  }
+  return latest?.join('.') ?? null
+}
 
 interface RiotEntry {
   id: string
@@ -81,3 +92,4 @@ export async function loadRiotTftLaunchCatalog(
       entries: supplemental?.teamPlannerMap.entries.filter(({ championId }) => activeChampions.has(championId)) ?? [] },
   }
 }
+
