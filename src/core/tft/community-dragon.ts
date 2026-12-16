@@ -1,4 +1,4 @@
-import type { TftStaticDataset } from '../../shared/index.js'
+import type { TeamPlannerChampionMap, TftChampion, TftStaticDataset } from '../../shared/index.js'
 
 type Row = Record<string, unknown>
 
@@ -28,7 +28,8 @@ export function isStaticIconPath(path: string): boolean {
   const cdragon = /^game\/assets\/(?:[a-z0-9_.()+ -]+\/)*[a-z0-9_.()+ -]+\.png$/.test(path)
   const gtimg = /^gtimg\/(?:champions|equip|hex|origins|classes|original-image)\/[a-z0-9_.()-]+\.png$/.test(path)
   const gtimgArt = /^gtimg-art\/s\d{1,3}\/624x318\/[A-Za-z0-9_.()-]+\.png$/.test(path)
-  return (cdragon || gtimg || gtimgArt) && !path.split('/').some((part) => part === '..' || part === '.')
+  const riot = /^ddragon\/\d{1,3}\.\d{1,3}\.\d{1,5}\/img\/tft-[a-z-]+\/[A-Za-z0-9_.-]+\.png$/i.test(path)
+  return (cdragon || gtimg || gtimgArt || riot) && !path.split('/').some((part) => part === '..' || part === '.')
 }
 
 export const isCommunityDragonIconPath = isStaticIconPath
@@ -47,10 +48,37 @@ function augmentTier(tags: string[]): 1 | 2 | 3 | undefined {
 const statText = (value: unknown): string | undefined =>
   typeof value === 'number' && Number.isFinite(value) ? String(Math.round(value * 100) / 100) : text(value) || undefined
 
+export function parseOfficialTeamPlannerMap(
+  planner: unknown,
+  setNumber: number,
+  champions: ReadonlyArray<Pick<TftChampion, 'id' | 'cost'>>,
+  requireKnownChampions = false,
+): TeamPlannerChampionMap {
+  const setName = `TFTSet${setNumber}`
+  const official = row(planner)?.[setName]
+  if (!Array.isArray(official) || official.length === 0) {
+    throw new Error('静态赛季与小队规划器赛季不一致')
+  }
+  const byId = new Map(champions.map((champion) => [champion.id.toLowerCase(), champion]))
+  const codes = new Set<number>()
+  const listed = new Set<string>()
+  const entries = rows(official).flatMap((entry) => {
+    const code = entry.team_planner_code
+    if (code === 0) return []
+    const id = text(entry.character_id).toLowerCase()
+    const champion = byId.get(id)
+    if (!id || (requireKnownChampions && !champion) || typeof code !== 'number' || !Number.isSafeInteger(code) ||
+        code < 1 || code > 0xfff || codes.has(code) || listed.has(id)) throw new Error('小队规划器棋子映射无效')
+    codes.add(code)
+    listed.add(id)
+    return champion && champion.cost > 0 ? [{ championId: champion.id, teamPlannerCode: code }] : []
+  })
+  return { setName, entries }
+}
+
 export function parseCommunityDragonDataset(data: unknown, planner: unknown, patch: string): TftStaticDataset {
   const source = row(data)
-  const bySet = row(planner)
-  if (!source || !bySet) throw new Error('CommunityDragon 数据格式无效')
+  if (!source || !row(planner)) throw new Error('CommunityDragon 数据格式无效')
 
   // A patch may publish revived sets and alternate modes. Require the newest
   // standard set to have its own planner mapping before replacing the cache.
@@ -58,11 +86,8 @@ export function parseCommunityDragonDataset(data: unknown, planner: unknown, pat
     typeof entry.number === 'number' && Number.isSafeInteger(entry.number) && entry.number > 0 &&
     entry.mutator === `TFTSet${entry.number}`,
   ).sort((a, b) => Number(b.number) - Number(a.number))[0]
-  const setNumber = Number(set?.number)
-  const setName = `TFTSet${setNumber}`
-  if (!set || !Array.isArray(bySet[setName]) || bySet[setName].length === 0) {
-    throw new Error('静态赛季与小队规划器赛季不一致')
-  }
+  if (!set) throw new Error('静态赛季与小队规划器赛季不一致')
+  const setNumber = Number(set.number)
 
   const traits = rows(set.traits).flatMap((entry) => {
     const id = text(entry.apiName)
@@ -74,7 +99,7 @@ export function parseCommunityDragonDataset(data: unknown, planner: unknown, pat
     return [{ id, apiName: id, name, breakpoints: [...new Set(breakpoints)].sort((a, b) => a - b), iconPath: iconPath(entry.icon) }]
   })
   const traitsByName = new Map(traits.map((trait) => [trait.name, trait.id]))
-  const champions = rows(set.champions).flatMap((entry) => {
+  const roster = rows(set.champions).flatMap((entry) => {
     const id = text(entry.apiName)
     const name = text(entry.name)
     const cost = entry.cost
@@ -102,19 +127,8 @@ export function parseCommunityDragonDataset(data: unknown, planner: unknown, pat
       ...(shopArtPaths.length ? { shopArtPaths } : {}),
     }]
   })
-  const championIds = new Map(champions.map(({ id }) => [id.toLowerCase(), id]))
-  const codes = new Set<number>()
-  const listed = new Set<string>()
-  const entries = rows(bySet[setName]).flatMap((entry) => {
-    const code = entry.team_planner_code
-    if (code === 0) return []
-    const championId = championIds.get(text(entry.character_id).toLowerCase())
-    if (!championId || typeof code !== 'number' || !Number.isSafeInteger(code) || code < 1 ||
-        codes.has(code) || listed.has(championId)) throw new Error('小队规划器棋子映射无效')
-    codes.add(code)
-    listed.add(championId)
-    return [{ championId, teamPlannerCode: code }]
-  })
+  const teamPlannerMap = parseOfficialTeamPlannerMap(planner, setNumber, roster, true)
+  const champions = roster.filter(({ cost }) => cost > 0)
 
   const byId = new Map(rows(source.items).map((entry) => [text(entry.apiName), entry]))
   const itemIds = new Set(strings(set.items))
@@ -141,8 +155,8 @@ export function parseCommunityDragonDataset(data: unknown, planner: unknown, pat
     return [{ id, apiName: id, name, tier: augmentTier(strings(entry.tags)), iconPath: iconPath(entry.icon),
       description: text(entry.desc).replace(/<[^>]*>/g, ' ').trim() || undefined }]
   })
-  if (![champions, traits, items, augments, entries].every((list) => list.length > 0)) {
+  if (![champions, traits, items, augments, teamPlannerMap.entries].every((list) => list.length > 0)) {
     throw new Error('CommunityDragon 静态赛季数据不完整')
   }
-  return { setNumber, patch, locale: 'zh_cn', champions, traits, items, augments, teamPlannerMap: { setName, entries } }
+  return { setNumber, patch, locale: 'zh_cn', champions, traits, items, augments, teamPlannerMap }
 }

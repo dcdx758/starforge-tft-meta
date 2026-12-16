@@ -1,4 +1,6 @@
 import type { ArchivedMatch, MatchDetails, MatchResult, MatchTrait, MatchUnit, TftStaticDataset } from '../../shared/index.js'
+import { catalogLookup } from './meta-catalog.js'
+import { normalizeTftPatch } from './tft-patch.js'
 
 type Row = Record<string, unknown>
 export const asMatchRow = (value: unknown): Row | undefined =>
@@ -67,7 +69,7 @@ function boardTraits(board: unknown): MatchTrait[] {
 }
 
 function version(value: unknown): string | undefined {
-  const match = /^(?:Version\s+|TFT\s+)?(\d{1,3}\.\d{1,3})(?:[. +\-]|$)/i.exec(text(value) ?? '')
+  const match = /^(?:Version\s+|TFT\s+)?(\d{1,3}\.\d{1,3}[a-z]?)(?:[. +\-]|$)/i.exec(text(value) ?? '')
   return match?.[1]
 }
 
@@ -126,9 +128,12 @@ export function parseTftSettlement(input: unknown, context: SettlementContext): 
   const augments = ids(rawAugments)
   const patch = version(info.patch ?? info.game_version ?? info.gameVersion ?? root.gameVersion) ?? version(context.clientVersion) ?? ''
   const catalog = context.dataset
-  const catalogMatches = !!catalog && !!patch && catalog.patch === patch &&
-    units.length > 0 && units.every((entry) => catalog.champions.some((champion) => champion.id === entry.id))
-  const set = explicitSet ?? setNumber(player) ?? (catalogMatches ? catalog.setNumber : 0)
+  const matchingCatalog = catalog && patch &&
+    normalizeTftPatch(catalog.setNumber, catalog.patch) === normalizeTftPatch(catalog.setNumber, patch) ? catalog : undefined
+  const champion = matchingCatalog && catalogLookup(matchingCatalog.champions, matchingCatalog.setNumber)
+  const inferredSet = matchingCatalog && champion && units.length > 0 && units.every((entry) => champion(entry.id))
+    ? matchingCatalog.setNumber : 0
+  const set = explicitSet ?? setNumber(player) ?? inferredSet
   const startedAt = timestamp(info.game_datetime ?? info.gameDatetime ?? info.gameStartTimestamp ?? info.gameCreation ?? context.startedAt) ?? ''
   const duration = typeof (info.game_length ?? info.gameLength) === 'number' ? Number(info.game_length ?? info.gameLength) : 0
   const calculatedEnd = startedAt && duration > 0 && duration < 86_400 ? new Date(Date.parse(startedAt) + duration * 1000).toISOString() : undefined
@@ -146,11 +151,17 @@ export function parseTftSettlement(input: unknown, context: SettlementContext): 
     const name = text(asMatchRow(value)?.name)
     if (id && name) names[id] = name
   }
-  if (catalog && set === catalog.setNumber && patch === catalog.patch) {
-    const used = new Set([...units.flatMap((entry) => [entry.id, ...entry.items]), ...traits.map((entry) => entry.id), ...augments])
-    for (const entry of [...catalog.champions, ...catalog.traits, ...catalog.items, ...catalog.augments]) {
-      if (used.has(entry.id)) names[entry.id] = entry.name
+  if (matchingCatalog && champion && set === matchingCatalog.setNumber) {
+    const addNames = (values: string[], find: (id: string) => { name: string } | undefined) => {
+      for (const id of values) {
+        const entry = find(id)
+        if (entry) names[id] = entry.name
+      }
     }
+    addNames(units.map((entry) => entry.id), champion)
+    addNames(units.flatMap((entry) => entry.items), catalogLookup(matchingCatalog.items, set))
+    addNames(traits.map((entry) => entry.id), catalogLookup(matchingCatalog.traits, set))
+    addNames(augments, catalogLookup(matchingCatalog.augments, set))
   }
   return {
     mode: 'tft', setNumber: set, patch, startedAt, endedAt, placement, result: matchResult(placement),

@@ -1,4 +1,5 @@
 import type { TftCompGuide, TftItem, TftSessionState, TftStaticDataset } from '../../shared/index.js'
+import { sameTftScope } from './tft-patch.js'
 
 export const IMPORTED_COMP_ID = 'team-planner-import'
 export const SAMPLE_COMP_IDS = ['sample-frontline', 'sample-backline', 's19-heartsteel', 's19-ion-spark'] as const
@@ -266,7 +267,7 @@ export function currentComp(state: TftSessionState, dataset: TftStaticDataset | 
 
 export function datasetForComp(state: TftSessionState, dataset: TftStaticDataset | null): TftStaticDataset | null {
   const selected = state.libraryComp
-  return !selected || (selected.setNumber === dataset?.setNumber && selected.patch === dataset.patch) ? dataset : null
+  return !selected || sameTftScope(selected, dataset) ? dataset : null
 }
 
 export function plannerComp(championIds: readonly string[]): TftCompGuide {

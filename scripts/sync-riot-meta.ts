@@ -5,7 +5,8 @@ import { META_RANKS, type TftStaticDataset, type CommunityCompBundleV1 } from '.
 import { pathToFileURL } from 'node:url'
 import { parseCommunityDragonDataset, readCommunityDragonPatch } from '../src/core/tft/community-dragon.js'
 import { aggregateRiotMatches, matchesRiotPatch, matchesForRank, RIOT_RANKS, type RiotMatchRecord, type RiotRankTier } from '../src/core/tft/meta-aggregator.js'
-import { latestPublishedTftPatch, loadRiotTftLaunchCatalog, RIOT_TFT_LAUNCH_SCOPE, RIOT_TFT_PATCH_NOTES } from '../src/core/tft/riot-tft-launch.js'
+import { patchPlaceholderWindow, loadRiotTftLaunchCatalog, publishedTftPatchAnnouncements, RIOT_TFT_GAME_UPDATES, RIOT_TFT_LAUNCH_SCOPE, RIOT_TFT_PATCH_NOTES, type TftPatchAnnouncement } from '../src/core/tft/riot-tft-launch.js'
+import { sameTftScope } from '../src/core/tft/tft-patch.js'
 
 type Region = 'asia' | 'americas' | 'europe' | 'sea'
 export const PLATFORM_TO_REGIONAL: Partial<Record<string, Region>> = {
@@ -31,6 +32,7 @@ interface MatchPoolSnapshot {
   setNumber: number
   updatedAt: string
   matches: RiotMatchRecord[]
+  earlyLaunchTransition?: true
 }
 
 export class RateLimiter {
@@ -61,6 +63,7 @@ async function fetchJsonWithRetry<T>(
         'X-Riot-Token': apiKey,
         Accept: 'application/json',
       },
+      redirect: 'manual',
       signal: AbortSignal.timeout(8000),
     }).catch(() => null)
     if (!response || response.status >= 500) {
@@ -108,13 +111,35 @@ async function fetchLiveStaticDataset(): Promise<TftStaticDataset> {
   return loadRiotTftLaunchCatalog(json, (path) => json('https://game.gtimg.cn/images/lol/act/img/tft/' + path))
 }
 
-async function latestOfficialTftPatch(): Promise<string | null> {
-  try {
-    const response = await fetch(RIOT_TFT_PATCH_NOTES, { signal: AbortSignal.timeout(10_000) })
-    return response.ok ? latestPublishedTftPatch(await response.text()) : null
-  } catch {
-    return null
-  }
+export async function fetchOfficialTftPatchAnnouncements(request = fetch): Promise<TftPatchAnnouncement[]> {
+  const listings = await Promise.all([RIOT_TFT_PATCH_NOTES, RIOT_TFT_GAME_UPDATES].map(async (url) => {
+    try {
+      const response = await request(url, { redirect: 'error', signal: AbortSignal.timeout(10_000) })
+      if (!response.ok) {
+        await response.body?.cancel()
+        return ''
+      }
+      const reader = response.body?.getReader()
+      if (!reader) return ''
+      const maxBytes = 4 * 1024 * 1024
+      const chunks: Uint8Array[] = []
+      let size = 0
+      try {
+        for (;;) {
+          const { done, value } = await reader.read()
+          if (done) return Buffer.concat(chunks, size).toString('utf8')
+          size += value.byteLength
+          if (size > maxBytes) return ''
+          chunks.push(value)
+        }
+      } finally {
+        await reader.cancel().catch(() => undefined)
+      }
+    } catch {
+      return ''
+    }
+  }))
+  return publishedTftPatchAnnouncements(listings.join('\n'))
 }
 
 async function atomicWriteUtf8(targetPath: string, text: string): Promise<void> {
@@ -129,15 +154,18 @@ async function atomicWriteUtf8(targetPath: string, text: string): Promise<void> 
   }
 }
 
-async function loadMatchPool(poolPath: string): Promise<RiotMatchRecord[]> {
+async function loadMatchPool(poolPath: string): Promise<Pick<MatchPoolSnapshot, 'matches' | 'earlyLaunchTransition'>> {
   try {
     const raw = await readFile(poolPath, 'utf8')
     const parsed = JSON.parse(raw) as Partial<MatchPoolSnapshot> | RiotMatchRecord[]
-    if (Array.isArray(parsed)) return parsed
-    if (parsed && Array.isArray(parsed.matches)) return parsed.matches
-    return []
+    if (Array.isArray(parsed)) return { matches: parsed }
+    if (parsed && Array.isArray(parsed.matches)) return {
+      matches: parsed.matches,
+      earlyLaunchTransition: parsed.setNumber === RIOT_TFT_LAUNCH_SCOPE.setNumber && parsed.earlyLaunchTransition === true ? true : undefined,
+    }
+    return { matches: [] }
   } catch {
-    return []
+    return { matches: [] }
   }
 }
 
@@ -247,21 +275,26 @@ async function main(): Promise<void> {
   console.log(`      当前赛季: S${dataset.setNumber} (${dataset.patch}) · 棋子 ${dataset.champions.length} · 强化 ${dataset.augments.length}`)
 
   const nowMs = Date.now()
-  const officialPatch = !aggregateOnly && dataset.setNumber === RIOT_TFT_LAUNCH_SCOPE.setNumber ? await latestOfficialTftPatch() : null
-  const launchPatchConfirmedUntil = officialPatch === RIOT_TFT_LAUNCH_SCOPE.patch ? nowMs : undefined
-  if (officialPatch) console.log('Riot 已公告的最新 TFT 补丁：' + officialPatch)
+  const existingPool = await loadMatchPool(poolFile)
+  const officialPatches = !aggregateOnly && dataset.setNumber >= RIOT_TFT_LAUNCH_SCOPE.setNumber ? await fetchOfficialTftPatchAnnouncements() : []
+  const placeholderWindow = patchPlaceholderWindow(dataset, nowMs, officialPatches, existingPool.earlyLaunchTransition)
+  if (officialPatches.length) console.log('Riot 已公告的最新 TFT 补丁：' + officialPatches[0].patch)
+  if (placeholderWindow) {
+    console.log(
+      `S${dataset.setNumber}.${dataset.patch} 占位样本窗口（UTC）：${new Date(placeholderWindow.from).toISOString()} ~ ${new Date(placeholderWindow.until).toISOString()}`,
+    )
+  }
   const cutoffMs = nowMs - windowHours * 3_600_000
-  const existingRawPool = await loadMatchPool(poolFile)
   function isCurrentRanked(match: RiotMatchRecord): boolean {
     const info = match?.info
     return !!match?.metadata?.match_id && info?.tft_set_number === dataset.setNumber &&
       info.queue_id === 1100 && typeof info.game_datetime === 'number' &&
       info.game_datetime >= cutoffMs && info.game_datetime <= nowMs &&
-      matchesRiotPatch(info, dataset, launchPatchConfirmedUntil) &&
+      matchesRiotPatch(info, dataset, placeholderWindow) &&
       Array.isArray(info.participants) && info.participants.length === 8
   }
 
-  const poolById = new Map(existingRawPool.filter((match) => isCurrentRanked(match) && match.rankTier && RIOT_RANKS.includes(match.rankTier)).map((match) => [match.metadata.match_id, match]))
+  const poolById = new Map(existingPool.matches.filter((match) => isCurrentRanked(match) && match.rankTier && RIOT_RANKS.includes(match.rankTier)).map((match) => [match.metadata.match_id, match]))
   console.log('[2/5] 已载入有效滚动池：' + poolById.size + ' 场')
   const platformGroups = new Map<Region, Set<string>>()
   for (const platform of platforms) {
@@ -272,6 +305,7 @@ async function main(): Promise<void> {
   }
 
   let newFetchedCount = 0
+  const rejectedVersions = new Set<string>()
   const promotedMatchIds = new Set<string>()
   const startTime = Math.floor(cutoffMs / 1000)
   const rotation = Math.floor(nowMs / 3_600_000)
@@ -334,7 +368,13 @@ async function main(): Promise<void> {
           'https://' + region + '.api.riotgames.com/tft/match/v1/matches/' + encodeURIComponent(matchId),
           apiKey, matchesLimiter,
         )
-        if (!match || !isCurrentRanked(match)) continue
+        if (!match) continue
+        if (!isCurrentRanked(match)) {
+          if (rejectedVersions.size < 5) {
+            rejectedVersions.add(`S${match.info?.tft_set_number ?? '?'}|${match.info?.game_version ?? 'unknown'}`)
+          }
+          continue
+        }
         poolById.set(matchId, { ...match, rankTier: ids.get(matchId) })
         newFetchedCount++
       }
@@ -342,6 +382,9 @@ async function main(): Promise<void> {
   }))
   for (const result of collected) if (result.status === 'rejected') console.warn('部分区服采样失败：', result.reason)
   if (collected.length && collected.every((result) => result.status === 'rejected')) throw new Error('所有区服采样失败')
+  if (newFetchedCount === 0 && rejectedVersions.size > 0) {
+    console.warn('被过滤样本版本样例：' + [...rejectedVersions].join(', '))
+  }
   
   const rolledMatches = [...poolById.values()]
     .sort((a, b) => (b.info?.game_datetime ?? 0) - (a.info?.game_datetime ?? 0))
@@ -351,6 +394,8 @@ async function main(): Promise<void> {
     setNumber: dataset.setNumber,
     updatedAt: new Date(nowMs).toISOString(),
     matches: rolledMatches.map(compactMatch),
+    earlyLaunchTransition: dataset.setNumber === RIOT_TFT_LAUNCH_SCOPE.setNumber &&
+      (placeholderWindow?.earlyTransition || existingPool.earlyLaunchTransition) ? true : undefined,
   }
   await atomicWriteUtf8(poolFile, JSON.stringify(poolSnapshot))
 
@@ -367,7 +412,7 @@ async function main(): Promise<void> {
       return []
     }
     const bundle = aggregateRiotMatches(matches, {
-      dataset, rank: id, targetPatch: dataset.patch, launchPatchConfirmedUntil, nowIso: new Date(nowMs).toISOString(),
+      dataset, rank: id, targetPatch: dataset.patch, placeholderWindow, nowIso: new Date(nowMs).toISOString(),
       minCompSamples: Math.min(envInt('META_MIN_COMP_SAMPLES', 12, 3, 200), Math.max(3, Math.ceil(matches.length / 20))),
       maxComps: envInt('META_MAX_COMPS', 64, 40, 80),
       windowHours, halfLifeHours,

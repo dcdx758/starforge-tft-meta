@@ -38,10 +38,17 @@ export interface WidgetPlacement {
   scale?: number
 }
 
+export interface OverlayToolbarPosition {
+  x: number
+  y: number
+}
+
 export interface OverlayLayoutState {
   layoutEpoch: number
+  presetVersion?: number
   locked: boolean
   widgets: Record<WidgetId, WidgetPlacement>
+  toolbar?: OverlayToolbarPosition
 }
 
 export interface GameWindowSnapshot {
@@ -374,6 +381,7 @@ export type HudAction =
 export interface LayoutChange {
   epoch: number
   widget?: { id: WidgetId; placement: Partial<WidgetPlacement> }
+  toolbar?: OverlayToolbarPosition
   locked?: boolean
 }
 

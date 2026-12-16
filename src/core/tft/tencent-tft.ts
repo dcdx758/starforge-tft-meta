@@ -295,15 +295,7 @@ export function parseTencentTftDataset(
   }
   const augments = [...augmentMap.values()]
 
-  const plannerCandidates = champions
-    .filter((champ) => champ.cost >= 1 && champ.cost <= 5)
-    .sort((a, b) => a.id.localeCompare(b.id))
-  const entries = (plannerCandidates.length ? plannerCandidates : champions).map((champ, idx) => ({
-    championId: champ.id,
-    teamPlannerCode: idx + 1,
-  }))
-
-  if (![champions, traits, items, augments, entries].every((list) => list.length > 0)) {
+  if (![champions, traits, items, augments].every((list) => list.length > 0)) {
     throw new Error('腾讯云顶静态赛季数据不完整')
   }
 
@@ -315,9 +307,6 @@ export function parseTencentTftDataset(
     traits,
     items,
     augments,
-    teamPlannerMap: {
-      setName: `TFTSet${setNumber}`,
-      entries,
-    },
+    teamPlannerMap: { setName: `TFTSet${setNumber}`, entries: [] },
   }
 }

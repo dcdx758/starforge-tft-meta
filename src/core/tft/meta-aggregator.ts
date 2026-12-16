@@ -11,6 +11,7 @@ import { parseCommunityBundle } from './community-bundle.js'
 import { MetaStatistics } from './meta-statistics.js'
 import { calculateTraits } from './trait-calculator.js'
 import { RIOT_TFT_LAUNCH_FROM, RIOT_TFT_LAUNCH_SCOPE, RIOT_TFT_LAUNCH_UNTIL } from './riot-tft-launch.js'
+import { normalizeTftPatch } from './tft-patch.js'
 
 export interface RiotMatchUnit {
   character_id: string
@@ -64,6 +65,8 @@ export interface AggregateOptions {
   targetPatch?: string
   /** Exclusive upper timestamp, when the official patch notes have confirmed the launch patch. */
   launchPatchConfirmedUntil?: number
+  /** Active patch window used when Riot Match-v1 reports an Unreal placeholder version. */
+  placeholderWindow?: { from: number; until: number; announcedPatch?: string }
   minCompSamples?: number
   maxComps?: number
   /** Rolling lookback window in hours when `info.game_datetime` is present (default 72). */
@@ -91,40 +94,69 @@ function stripSetAndPrefix(raw: string): string {
 }
 
 function buildLookup<T extends { id: string; apiName: string; name: string }>(entries: readonly T[], setNumber: number) {
-  const exact = new Map<string, T>()
-  const normalized = new Map<string, T>()
+  const exact = new Map<string, T | null>()
+  const normalized = new Map<string, T | null>()
+  const localized = new Map<string, T | null>()
+  const register = (map: Map<string, T | null>, key: string, entry: T) => {
+    if (!key) return
+    if (!map.has(key)) map.set(key, entry)
+    else if (map.get(key) !== entry) map.set(key, null)
+  }
+  const nameKey = (name: string) => name.trim().normalize('NFKC').toLowerCase()
   for (const entry of entries) {
-    exact.set(entry.id.toLowerCase(), entry)
-    exact.set(entry.apiName.toLowerCase(), entry)
-    const normId = stripSetAndPrefix(entry.id)
-    if (normId && !normalized.has(normId)) normalized.set(normId, entry)
-    const normApi = stripSetAndPrefix(entry.apiName)
-    if (normApi && !normalized.has(normApi)) normalized.set(normApi, entry)
+    for (const id of [entry.id, entry.apiName]) {
+      register(exact, id.toLowerCase(), entry)
+      register(normalized, stripSetAndPrefix(id), entry)
+    }
+    register(localized, nameKey(entry.name), entry)
   }
   return (rawId: string): T | undefined => {
-    const clean = rawId.trim()
+    const clean = typeof rawId === 'string' ? rawId.trim() : ''
     if (!clean) return undefined
-    const direct = exact.get(clean.toLowerCase())
-    if (direct) return direct
+    const exactKey = clean.toLowerCase()
+    if (exact.has(exactKey)) return exact.get(exactKey) ?? undefined
     const explicitSet = /^(?:TFT|DA_)(\d+)_/i.exec(clean)?.[1]
     if (explicitSet && Number(explicitSet) !== setNumber) return undefined
-    return normalized.get(stripSetAndPrefix(clean))
+    const local = localized.get(nameKey(clean))
+    const alias = normalized.get(stripSetAndPrefix(clean))
+    if (local === null || alias === null || local && alias && local !== alias) return undefined
+    return local ?? alias
   }
 }
 
 export function extractPatchFromGameVersion(version?: string): string | null {
   if (!version) return null
-  const m = /(\d{1,3}\.\d{1,3})/.exec(version)
+  const m = /(\d{1,3}\.\d{1,3}(?:[a-z]\b)?)/i.exec(version)
   return m ? m[1] : null
 }
 
-export function matchesRiotPatch(info: RiotMatchRecord['info'], scope: LibraryScope, confirmedUntil = RIOT_TFT_LAUNCH_UNTIL): boolean {
+export type PatchMatchWindow = {
+  from: number
+  until: number
+  announcedPatch?: string
+}
+
+export function matchesRiotPatch(
+  info: RiotMatchRecord['info'],
+  scope: LibraryScope,
+  placeholderWindow: number | PatchMatchWindow = RIOT_TFT_LAUNCH_UNTIL,
+): boolean {
   if (info.tft_set_number !== scope.setNumber) return false
   const patch = extractPatchFromGameVersion(info.game_version)
-  if (patch !== null) return patch === scope.patch
-  return scope.setNumber === RIOT_TFT_LAUNCH_SCOPE.setNumber && scope.patch === RIOT_TFT_LAUNCH_SCOPE.patch &&
-    info.game_version?.trim() === 'TFT Unreal Version ?.?.?.?' && typeof info.game_datetime === 'number' &&
-    info.game_datetime >= RIOT_TFT_LAUNCH_FROM && info.game_datetime < confirmedUntil
+  const target = normalizeTftPatch(scope.setNumber, scope.patch)
+  if (patch !== null) {
+    const normalized = normalizeTftPatch(scope.setNumber, patch)
+    if (normalized === target) return true
+    return typeof placeholderWindow === 'object' && !!placeholderWindow.announcedPatch &&
+      normalized === normalizeTftPatch(scope.setNumber, placeholderWindow.announcedPatch)
+  }
+  if (info.game_version?.trim() !== 'TFT Unreal Version ?.?.?.?' || typeof info.game_datetime !== 'number') return false
+  if (typeof placeholderWindow === 'object') {
+    return scope.setNumber >= RIOT_TFT_LAUNCH_SCOPE.setNumber &&
+      info.game_datetime >= placeholderWindow.from && info.game_datetime < placeholderWindow.until
+  }
+  return scope.setNumber === RIOT_TFT_LAUNCH_SCOPE.setNumber && target === RIOT_TFT_LAUNCH_SCOPE.patch &&
+    info.game_datetime >= RIOT_TFT_LAUNCH_FROM && info.game_datetime < placeholderWindow
 }
 
 function safeId(raw: string): string {
@@ -352,6 +384,7 @@ export function aggregateRiotMatches(
     targetSetNumber = dataset.setNumber,
     targetPatch,
     launchPatchConfirmedUntil,
+    placeholderWindow,
     minCompSamples = 3,
     maxComps = 64,
     rank,
@@ -393,8 +426,11 @@ export function aggregateRiotMatches(
 
     seenMatches.add(id)
     validMatches.push({ match, timeWeight })
-    const p = extractPatchFromGameVersion(info.game_version)
-    if (p) patchCounts.set(p, (patchCounts.get(p) ?? 0) + timeWeight)
+    const patch = extractPatchFromGameVersion(info.game_version)
+    if (patch) {
+      const normalized = normalizeTftPatch(targetSetNumber, patch)
+      patchCounts.set(normalized, (patchCounts.get(normalized) ?? 0) + timeWeight)
+    }
   }
 
   const dominantPatch =
@@ -403,9 +439,9 @@ export function aggregateRiotMatches(
     dataset.patch
 
   const filteredMatches = validMatches.filter(({ match }) => {
-    if (targetPatch) return matchesRiotPatch(match.info, { setNumber: targetSetNumber, patch: targetPatch }, launchPatchConfirmedUntil)
+    if (targetPatch) return matchesRiotPatch(match.info, { setNumber: targetSetNumber, patch: targetPatch }, placeholderWindow ?? launchPatchConfirmedUntil)
     const p = extractPatchFromGameVersion(match.info?.game_version)
-    return !p || p === dominantPatch
+    return !p || normalizeTftPatch(targetSetNumber, p) === normalizeTftPatch(targetSetNumber, dominantPatch)
   })
 
   const entries: NormalizedEntry[] = []
