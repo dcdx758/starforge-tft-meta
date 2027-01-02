@@ -75,7 +75,9 @@ export interface AggregateOptions {
   halfLifeHours?: number
   /** Diversity cap on how many comps share the same primary trait (default 8). */
   maxPerPrimaryTrait?: number
-  /** Empirical Bayes prior sample weight pulling sparse comp averages toward 4.5 (default 8). */
+  /** Minimum pick rate (0..1) relative to valid boards; auto-applied when >= 5000 boards unless explicitly set. */
+  minPickRate?: number
+  /** Empirical Bayes prior sample weight pulling sparse comp averages toward 4.5 (auto-scaled for >= 5000 boards). */
   compPriorWeight?: number
   source?: string
   nowIso?: string
@@ -175,6 +177,8 @@ function tierForComp(avgPlacement: number): TftCompGuide['tier'] {
 interface NormalizedEntry {
   placement: number
   timeWeight: number
+  primaryTraitId: string
+  primaryCarryId: string
   coreAnchorSet: Set<string>
   unitDetails: Array<{ id: string; stars: 1 | 2 | 3; items: string[]; cost: number }>
   activeTraits: Array<{ id: string; weight: number; breakpoint?: number }>
@@ -182,15 +186,101 @@ interface NormalizedEntry {
 
 interface CompCluster {
   entries: NormalizedEntry[]
-  anchorUnion: Set<string>
+  weightSum: number
+  unitWeights: Map<string, number>
+  traitWeights: Map<string, number>
+  carryWeights: Map<string, number>
+  centroidAnchors: Set<string>
+  primaryTraitId: string
+  primaryCarryId: string
 }
 
 interface ChampAggregate {
   count: number
   weightSum: number
+  placementWeightedSum: number
   starWeightedSum: number
   itemUnitWeightedSum: number
   itemScores: Map<string, number>
+}
+
+function clusterRhythmKind(cluster: CompCluster, champCosts: ReadonlyMap<string, number>): 'reroll' | 'standard' {
+  const carryId = cluster.primaryCarryId
+  if (!carryId) return 'standard'
+  const cost = champCosts.get(carryId) ?? 4
+  if (cost > 3) return 'standard'
+  let count = 0
+  let stars = 0
+  for (const entry of cluster.entries) {
+    const unit = entry.unitDetails.find((u) => u.id === carryId)
+    if (unit) {
+      count++
+      stars += unit.stars
+    }
+  }
+  return count > 0 && stars / count >= 2.5 ? 'reroll' : 'standard'
+}
+
+function round2(value: number): number {
+  return Math.round(value * 100) / 100
+}
+
+function round3(value: number): number {
+  return Math.round(value * 1000) / 1000
+}
+
+function topKeys(weights: ReadonlyMap<string, number>, limit: number): string[] {
+  return [...weights.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .slice(0, limit)
+    .map(([key]) => key)
+}
+
+function updateClusterStats(cluster: CompCluster, entry: NormalizedEntry): void {
+  cluster.entries.push(entry)
+  cluster.weightSum += entry.timeWeight
+  const seenUnits = new Set<string>()
+  for (const unit of entry.unitDetails) {
+    if (seenUnits.has(unit.id)) continue
+    seenUnits.add(unit.id)
+    const unitWeight = entry.timeWeight * (entry.coreAnchorSet.has(unit.id) ? 1.5 : 1)
+    cluster.unitWeights.set(unit.id, (cluster.unitWeights.get(unit.id) ?? 0) + unitWeight)
+  }
+  if (entry.primaryTraitId !== 'flex') {
+    cluster.traitWeights.set(entry.primaryTraitId, (cluster.traitWeights.get(entry.primaryTraitId) ?? 0) + entry.timeWeight)
+    for (const tr of entry.activeTraits) {
+      if (tr.id !== entry.primaryTraitId) {
+        cluster.traitWeights.set(tr.id, (cluster.traitWeights.get(tr.id) ?? 0) + entry.timeWeight * 0.35)
+      }
+    }
+  }
+  if (entry.primaryCarryId) {
+    cluster.carryWeights.set(entry.primaryCarryId, (cluster.carryWeights.get(entry.primaryCarryId) ?? 0) + entry.timeWeight)
+  }
+  if (cluster.entries.length <= 24 || cluster.entries.length % 8 === 0) {
+    refreshClusterCentroid(cluster)
+  }
+}
+
+function refreshClusterCentroid(cluster: CompCluster): void {
+  cluster.centroidAnchors = new Set(topKeys(cluster.unitWeights, 6))
+  cluster.primaryTraitId = topKeys(cluster.traitWeights, 1)[0] ?? 'flex'
+  cluster.primaryCarryId = topKeys(cluster.carryWeights, 1)[0] ?? ''
+}
+
+function mergeIntoCluster(target: CompCluster, source: CompCluster): void {
+  for (const entry of source.entries) target.entries.push(entry)
+  target.weightSum += source.weightSum
+  for (const [id, w] of source.unitWeights) {
+    target.unitWeights.set(id, (target.unitWeights.get(id) ?? 0) + w)
+  }
+  for (const [id, w] of source.traitWeights) {
+    target.traitWeights.set(id, (target.traitWeights.get(id) ?? 0) + w)
+  }
+  for (const [id, w] of source.carryWeights) {
+    target.carryWeights.set(id, (target.carryWeights.get(id) ?? 0) + w)
+  }
+  refreshClusterCentroid(target)
 }
 
 function buildBoardStages(
@@ -202,6 +292,7 @@ function buildBoardStages(
 ): {
   stages: TftCompGuide['stages']
   coreCarryIds: string[]
+  flexUnits: NonNullable<TftCompGuide['flexUnits']>
   primaryTraitId: string
   topTraitNames: string[]
   mainCarryName: string
@@ -221,7 +312,7 @@ function buildBoardStages(
     for (const u of entry.unitDetails) {
       let st = champStats.get(u.id)
       if (!st) {
-        st = { count: 0, weightSum: 0, starWeightedSum: 0, itemUnitWeightedSum: 0, itemScores: new Map() }
+        st = { count: 0, weightSum: 0, placementWeightedSum: 0, starWeightedSum: 0, itemUnitWeightedSum: 0, itemScores: new Map() }
         champStats.set(u.id, st)
       }
       if (!seenChamp.has(u.id)) {
@@ -229,6 +320,7 @@ function buildBoardStages(
         seenChamp.add(u.id)
       }
       st.weightSum += entry.timeWeight
+      st.placementWeightedSum += entry.placement * entry.timeWeight
       st.starWeightedSum += u.stars * entry.timeWeight
       if (u.items.length > 0) st.itemUnitWeightedSum += u.items.length * entry.timeWeight
       for (const itemId of u.items) {
@@ -262,6 +354,7 @@ function buildBoardStages(
         freq: st.count / n,
         count: st.count,
         weightSum: st.weightSum,
+        avgPlacement: st.placementWeightedSum / denom,
         exactAvgStar,
         avgStar: Math.max(1, Math.min(3, Math.round(exactAvgStar))) as 1 | 2 | 3,
         cost: champCosts.get(id) ?? 1,
@@ -274,7 +367,57 @@ function buildBoardStages(
   const boardSizes = cluster.entries.map((entry) => new Set(entry.unitDetails.map((unit) => unit.id)).size)
     .sort((a, b) => a - b)
   const typicalSize = Math.min(10, boardSizes[Math.floor(boardSizes.length / 2)])
-  const lateRoster = rankedChamps.slice(0, typicalSize)
+  const coreTargetSize = typicalSize >= 8 ? 8 : typicalSize
+  let lateRoster = rankedChamps.slice(0, coreTargetSize)
+  const carryCandidatesInitial = [...lateRoster].sort(
+    (a, b) => b.itemLoad * b.cost - a.itemLoad * a.cost || b.cost - a.cost,
+  )
+  const initialCarryIds = new Set(carryCandidatesInitial.slice(0, 2).map((c) => c.id))
+
+  // Keep core board trait-coherent: swap a low-frequency filler unit for a runner-up if it raises active trait tiers.
+  if (coreTargetSize >= 6 && rankedChamps.length > coreTargetSize) {
+    const scoreTraits = (roster: typeof rankedChamps) => {
+      const states = calculateTraits(roster.map((u) => u.id), {}, dataset.champions, dataset.traits)
+      const tierSum = states.reduce((sum, s) => sum + s.activeTier, 0)
+      const activeCount = states.filter((s) => s.activeTier > 0).length
+      return { tierSum, activeCount, byId: new Map(states.map((s) => [s.traitId, s.activeTier])) }
+    }
+    const baseScore = scoreTraits(lateRoster)
+    const swappableIndex = [...lateRoster]
+      .map((u, idx) => ({ u, idx }))
+      .filter(({ u }) => !initialCarryIds.has(u.id) && u.freq < 0.55)
+      .sort((a, b) => a.u.freq - b.u.freq || a.u.weightSum - b.u.weightSum)[0]?.idx
+    if (swappableIndex !== undefined) {
+      let bestSwap: { candidate: (typeof rankedChamps)[number]; gain: number } | undefined
+      for (const candidate of rankedChamps.slice(coreTargetSize, coreTargetSize + 8)) {
+        if (candidate.freq < 0.2) continue
+        const trial = [...lateRoster]
+        trial[swappableIndex] = candidate
+        const trialScore = scoreTraits(trial)
+        const breaksBreakpoint = [...baseScore.byId].some(([tid, tier]) => tier > 0 && (trialScore.byId.get(tid) ?? 0) < tier)
+        if (breaksBreakpoint) continue
+        const gain = (trialScore.tierSum - baseScore.tierSum) * 2 + (trialScore.activeCount - baseScore.activeCount)
+        if (gain > 0 && (!bestSwap || gain > bestSwap.gain || (gain === bestSwap.gain && candidate.freq > bestSwap.candidate.freq))) {
+          bestSwap = { candidate, gain }
+        }
+      }
+      if (bestSwap) {
+        lateRoster = [...lateRoster]
+        lateRoster[swappableIndex] = bestSwap.candidate
+      }
+    }
+  }
+
+  const lateRosterIds = new Set(lateRoster.map((u) => u.id))
+  const flexUnits: NonNullable<TftCompGuide['flexUnits']> = rankedChamps
+    .filter((u) => !lateRosterIds.has(u.id) && u.freq >= 0.12)
+    .slice(0, 6)
+    .map((u) => ({
+      championId: u.id,
+      rate: round3(u.freq),
+      avgPlacement: round2(u.avgPlacement),
+    }))
+
   const carryCandidates = [...lateRoster].sort(
     (a, b) => b.itemLoad * b.cost - a.itemLoad * a.cost || b.cost - a.cost,
   )
@@ -304,34 +447,80 @@ function buildBoardStages(
   const mainCarryName = carryNames || '运营阵容'
   const stageBoard = (roster: typeof rankedChamps, reserveCorners: boolean): TftBoardUnit[] => {
     const occupied = new Set<number>()
-    const primaryRanged = roster.filter((unit) => coreCarryIds.includes(unit.id) &&
-      Number.parseFloat(championById.get(unit.id)?.stats?.range ?? '') >= 3)
-    const corner = new Map(primaryRanged.slice(0, 2).map((unit, index) => [unit.id, index === 0 ? 0 : 6]))
-    const guards = reserveCorners ? [...roster].filter((unit) => !coreCarryIds.includes(unit.id) &&
-      Number.parseFloat(championById.get(unit.id)?.stats?.range ?? '') !== 1)
-      .sort((a, b) => a.cost - b.cost || a.itemLoad - b.itemLoad).slice(0, corner.size) : []
-    const guardCols = new Map(guards.map((unit, index) => [unit.id, index === 0 ? 1 : 5]))
-    const ordered = [...roster].sort((a, b) => Number(corner.has(b.id) || guardCols.has(b.id)) -
-      Number(corner.has(a.id) || guardCols.has(a.id)))
-    return ordered.flatMap((unit) => {
-      const champion = championById.get(unit.id)
-      const role = champion?.role ?? ''
-      const range = Number.parseFloat(champion?.stats?.range ?? '')
-      const tank = /坦克|tank/i.test(role)
-      const melee = range === 1 || /战士|斗士|fighter|duelist/i.test(role)
-      const side = corner.get(unit.id) ?? guardCols.get(unit.id)
-      const rows = side !== undefined ? [3, 2, 1, 0] : tank ? [0, 1, 2, 3] : melee ? [0, 1, 2, 3] : [3, 2, 1, 0]
-      const cols = side !== undefined ? [side, 2, 4, 3, 1, 5, 0, 6] : melee && !tank ?
-        [1, 5, 0, 6, 2, 4, 3] : [3, 2, 4, 1, 5, 0, 6]
+    const result: TftBoardUnit[] = []
+    const place = (unit: (typeof rankedChamps)[number], rows: readonly number[], cols: readonly number[]) => {
       for (const row of rows) {
         for (const col of cols) {
           if (occupied.has(row * 7 + col)) continue
           occupied.add(row * 7 + col)
-          return [{ row, col, championId: unit.id, stars: unit.avgStar, items: unit.topItems }]
+          result.push({ row, col, championId: unit.id, stars: unit.avgStar, items: unit.topItems })
+          return true
         }
       }
-      return []
+      return false
+    }
+
+    const isTankRole = (u: (typeof rankedChamps)[number]) => /坦克|tank/i.test(championById.get(u.id)?.role ?? '')
+    const rangeOf = (u: (typeof rankedChamps)[number]) => Number.parseFloat(championById.get(u.id)?.stats?.range ?? '')
+    const isMelee = (u: (typeof rankedChamps)[number]) => {
+      const role = championById.get(u.id)?.role ?? ''
+      return rangeOf(u) === 1 || /战士|斗士|刺客|fighter|duelist|assassin/i.test(role)
+    }
+
+    const placedIds = new Set<string>()
+    const rangedCarries = roster.filter((u) => coreCarryIds.includes(u.id) && !isTankRole(u) && rangeOf(u) !== 1)
+    const frontlinerPool = roster.filter((u) => !rangedCarries.includes(u) && (isTankRole(u) || isMelee(u)))
+    const mainTank = [...frontlinerPool].sort(
+      (a, b) => (b.itemLoad * 2 + b.cost * 0.4 + b.exactAvgStar * 0.3) - (a.itemLoad * 2 + a.cost * 0.4 + a.exactAvgStar * 0.3),
+    )[0]
+
+    // 1. Main tank front-center
+    if (mainTank && place(mainTank, [0, 1, 2, 3], [3, 2, 4, 1, 5, 0, 6])) {
+      placedIds.add(mainTank.id)
+    }
+
+    // 2. Primary & secondary ranged carries in back corners
+    const cornerCols = [0, 6]
+    const guardCols: number[] = []
+    rangedCarries.slice(0, 2).forEach((carry, idx) => {
+      const col = cornerCols[idx]
+      if (place(carry, [3, 2, 1, 0], [col, 2, 4, 3, 1, 5, 0, 6])) {
+        placedIds.add(carry.id)
+        guardCols.push(idx === 0 ? 1 : 5)
+      }
     })
+
+    // 3. Corner guards (lowest-cost non-carry ranged/utility units)
+    if (reserveCorners && guardCols.length) {
+      const guards = [...roster]
+        .filter((u) => !placedIds.has(u.id) && !coreCarryIds.includes(u.id) && rangeOf(u) !== 1 && !isTankRole(u))
+        .sort((a, b) => a.cost - b.cost || a.itemLoad - b.itemLoad)
+        .slice(0, guardCols.length)
+      guards.forEach((guard, idx) => {
+        if (place(guard, [3, 2, 1, 0], [guardCols[idx], 2, 4, 3, 1, 5, 0, 6])) {
+          placedIds.add(guard.id)
+        }
+      })
+    }
+
+    // 4. Remaining tanks front-inner
+    for (const unit of roster) {
+      if (placedIds.has(unit.id) || !isTankRole(unit)) continue
+      if (place(unit, [0, 1, 2, 3], [2, 4, 3, 1, 5, 0, 6])) placedIds.add(unit.id)
+    }
+
+    // 5. Melee fighters on front flanks
+    for (const unit of roster) {
+      if (placedIds.has(unit.id) || !isMelee(unit)) continue
+      if (place(unit, [0, 1, 2, 3], [1, 5, 0, 6, 2, 4, 3])) placedIds.add(unit.id)
+    }
+
+    // 6. Remaining ranged/support units back-center
+    for (const unit of roster) {
+      if (placedIds.has(unit.id)) continue
+      if (place(unit, [3, 2, 1, 0], [3, 2, 4, 1, 5, 0, 6])) placedIds.add(unit.id)
+    }
+    return result
   }
   const lateIds = new Set(lateRoster.map((unit) => unit.id))
   const candidates = transitionBoards.get(primaryTraitId) ?? []
@@ -347,7 +536,7 @@ function buildBoardStages(
       if (champion.cost < 1 || champion.cost > 3 || candidatesById.has(champion.id) ||
           (!champion.traits.includes(primaryTraitId) && !fromSamples.has(champion.id))) continue
       candidatesById.set(champion.id, { id: champion.id, cost: champion.cost, freq: 0, count: 0, weightSum: 0,
-        exactAvgStar: 1, avgStar: 1, itemLoad: 0, topItems: [] })
+        avgPlacement: 4.5, exactAvgStar: 1, avgStar: 1, itemLoad: 0, topItems: [] })
     }
     const preference = (unit: (typeof rankedChamps)[number]) => Number(fromSamples.has(unit.id)) * 4 +
       Number(championById.get(unit.id)?.traits.includes(primaryTraitId)) * 2 + unit.freq - unit.cost * 0.5
@@ -367,6 +556,7 @@ function buildBoardStages(
       late,
     },
     coreCarryIds,
+    flexUnits,
     primaryTraitId,
     topTraitNames,
     mainCarryName,
@@ -391,7 +581,8 @@ export function aggregateRiotMatches(
     windowHours = 72,
     halfLifeHours = 24,
     maxPerPrimaryTrait = 8,
-    compPriorWeight = 8,
+    minPickRate,
+    compPriorWeight,
     source = 'Riot Ranked TFT',
     nowIso = new Date().toISOString(),
   } = options
@@ -455,7 +646,6 @@ export function aggregateRiotMatches(
       const unitDetails: NormalizedEntry['unitDetails'] = []
       const observedUnits: Parameters<MetaStatistics['observeBoard']>[0][number][] = []
       const uniqueChampSet = new Set<string>()
-      const coreAnchorSet = new Set<string>()
 
       for (const rawUnit of part.units ?? []) {
         const champ = findChamp(rawUnit.character_id)
@@ -475,9 +665,6 @@ export function aggregateRiotMatches(
           completeItems: rawUnit.itemNames?.length === 3 && mappedItems.length === 3 &&
             mappedItems.every((item) => !componentItemIds.has(item)),
         })
-        if (champ.cost >= 3 || stars >= 3 || mappedItems.length >= 2) {
-          coreAnchorSet.add(champ.id)
-        }
       }
 
       const activeTraits: Array<{ id: string; weight: number; breakpoint?: number }> = []
@@ -524,26 +711,50 @@ export function aggregateRiotMatches(
       }
 
       if (uniqueChampSet.size < 4 || (part.placement > 4 && uniqueChampSet.size < 5)) continue
-      if (coreAnchorSet.size < 2) {
-        for (const id of uniqueChampSet) coreAnchorSet.add(id)
+
+      // Stage 1 compact core anchor: itemized units (2+), 3-stars, then highest-cost/itemized fillers up to 5.
+      const anchorUnits = [...unitDetails].sort((a, b) =>
+        Number(b.items.length >= 2 || b.stars >= 3) - Number(a.items.length >= 2 || a.stars >= 3) ||
+        Number(b.items.length > 0) - Number(a.items.length > 0) ||
+        b.cost - a.cost ||
+        b.stars - a.stars ||
+        a.id.localeCompare(b.id))
+      const compactAnchors = new Set<string>()
+      for (const u of anchorUnits) {
+        if (u.items.length >= 2 || u.stars >= 3 || compactAnchors.size < Math.min(5, unitDetails.length)) {
+          compactAnchors.add(u.id)
+        }
+        if (compactAnchors.size >= 6) break
       }
+      if (compactAnchors.size < 2) {
+        for (const id of uniqueChampSet) compactAnchors.add(id)
+      }
+
+      const sortedActiveTraits = [...activeTraits].sort((a, b) =>
+        b.weight - a.weight || (b.breakpoint ?? 0) - (a.breakpoint ?? 0) || a.id.localeCompare(b.id))
+      const primaryTraitId = sortedActiveTraits[0]?.id ?? 'flex'
+      const primaryCarryId = [...unitDetails].sort((a, b) =>
+        (b.items.length * b.cost + (b.stars >= 3 ? 2 : 0)) - (a.items.length * a.cost + (a.stars >= 3 ? 2 : 0)) ||
+        b.cost - a.cost || a.id.localeCompare(b.id))[0]?.id ?? ''
 
       entries.push({
         placement: part.placement,
         timeWeight,
-        coreAnchorSet,
+        primaryTraitId,
+        primaryCarryId,
+        coreAnchorSet: compactAnchors,
         unitDetails,
         activeTraits,
       })
     }
   }
 
-  // Compare only clusters that share an anchor and reuse identical signatures.
-  const clusters: CompCluster[] = []
+  // Stage 1: Dynamic centroid clustering over compact core anchors.
+  const rawClusters: CompCluster[] = []
   const byAnchor = new Map<string, CompCluster[]>()
   const bySignature = new Map<string, CompCluster>()
   for (const entry of entries) {
-    const signature = [...entry.coreAnchorSet].sort().join('|')
+    const signature = entry.primaryTraitId + '#' + [...entry.coreAnchorSet].sort().join('|')
     let bestCluster = bySignature.get(signature)
     if (!bestCluster) {
       const intersections = new Map<CompCluster, number>()
@@ -554,15 +765,28 @@ export function aggregateRiotMatches(
       }
       let bestSim = 0
       for (const [cluster, shared] of intersections) {
-        const sim = shared / (entry.coreAnchorSet.size + cluster.anchorUnion.size - shared)
-        if (sim >= 0.58 && sim > bestSim) {
+        const unionSize = entry.coreAnchorSet.size + cluster.centroidAnchors.size - shared
+        const sim = unionSize > 0 ? shared / unionSize : 0
+        const sameArchetype = cluster.primaryTraitId === entry.primaryTraitId &&
+          cluster.primaryCarryId !== '' && cluster.primaryCarryId === entry.primaryCarryId
+        const threshold = sameArchetype ? 0.45 : 0.50
+        if (sim >= threshold && sim > bestSim) {
           bestSim = sim
           bestCluster = cluster
         }
       }
       if (!bestCluster) {
-        bestCluster = { entries: [], anchorUnion: entry.coreAnchorSet }
-        clusters.push(bestCluster)
+        bestCluster = {
+          entries: [],
+          weightSum: 0,
+          unitWeights: new Map(),
+          traitWeights: new Map(),
+          carryWeights: new Map(),
+          centroidAnchors: new Set(entry.coreAnchorSet),
+          primaryTraitId: entry.primaryTraitId,
+          primaryCarryId: entry.primaryCarryId,
+        }
+        rawClusters.push(bestCluster)
         for (const anchor of entry.coreAnchorSet) {
           const index = byAnchor.get(anchor)
           if (index) index.push(bestCluster)
@@ -571,13 +795,53 @@ export function aggregateRiotMatches(
       }
       bySignature.set(signature, bestCluster)
     }
-    bestCluster.entries.push(entry)
+    updateClusterStats(bestCluster, entry)
   }
+
+  // Stage 2: Post-clustering variant merge pass collapsing same-archetype flex variants.
+  for (const cluster of rawClusters) refreshClusterCentroid(cluster)
+  rawClusters.sort((a, b) => b.weightSum - a.weightSum || b.entries.length - a.entries.length)
+  const clusters: CompCluster[] = []
+  for (const candidate of rawClusters) {
+    const candTop5 = topKeys(candidate.unitWeights, 5)
+    const candTop2Carries = topKeys(candidate.carryWeights, 2)
+    let target: CompCluster | undefined
+    for (const accepted of clusters) {
+      const accTop5 = topKeys(accepted.unitWeights, 5)
+      const accSet = new Set(accTop5)
+      const overlap = candTop5.filter((id) => accSet.has(id)).length
+      const minLen = Math.max(1, Math.min(candTop5.length, accTop5.length))
+      const sameTrait = accepted.primaryTraitId !== 'flex' && accepted.primaryTraitId === candidate.primaryTraitId
+      const sameMainCarry = accepted.primaryCarryId !== '' && accepted.primaryCarryId === candidate.primaryCarryId
+      const accTop2Carries = new Set(topKeys(accepted.carryWeights, 2))
+      const sameTwoCarries = candTop2Carries.length === 2 && candTop2Carries.every((id) => accTop2Carries.has(id))
+      const sameCarryCostTier = accepted.primaryCarryId !== '' && candidate.primaryCarryId !== '' &&
+        clusterRhythmKind(accepted, champCosts) === clusterRhythmKind(candidate, champCosts)
+      const accTopHigh = topKeys(accepted.unitWeights, 5).filter((id) => (champCosts.get(id) ?? 1) >= 3)
+      const candTopHighSet = new Set(candTop5.filter((id) => (champCosts.get(id) ?? 1) >= 3))
+      const highCostOverlap = accTopHigh.filter((id) => candTopHighSet.has(id)).length
+      const mergeByTrait = sameTrait && (sameMainCarry || (sameCarryCostTier && (highCostOverlap >= 2 || overlap >= Math.min(4, minLen))))
+      const mergeByCarries = sameTwoCarries && overlap >= Math.min(3, minLen)
+      if (mergeByTrait || mergeByCarries) {
+        target = accepted
+        break
+      }
+    }
+    if (target) mergeIntoCluster(target, candidate)
+    else clusters.push(candidate)
+  }
+
+  const totalObservedBoards = entries.length
+  const effectiveMinPickRate = minPickRate !== undefined ? minPickRate : totalObservedBoards >= 5000 ? 0.003 : 0
+  const effectiveMinSamples = Math.max(minCompSamples, effectiveMinPickRate > 0 ? Math.ceil(totalObservedBoards * effectiveMinPickRate) : 0)
+  const effectivePriorWeight = compPriorWeight !== undefined
+    ? compPriorWeight
+    : totalObservedBoards >= 5000 ? Math.max(8, Math.min(140, Math.round(totalObservedBoards * 0.0012))) : 8
 
   const transitionBoards = new Map([...transitions].map(([trait, boards]) =>
     [trait, [...boards.values()].sort((a, b) => b.weight - a.weight).slice(0, 40)]))
   const evaluatedClusters = clusters
-    .filter((c) => c.entries.length >= minCompSamples)
+    .filter((c) => c.entries.length >= effectiveMinSamples)
     .map((cluster) => {
       const count = cluster.entries.length
       let weightSum = 0
@@ -593,7 +857,7 @@ export function aggregateRiotMatches(
         if (e.placement === 1) winCount++
       }
       const rawAvg = rawPlacementSum / count
-      const smoothedAvg = (weightedPlacementSum + compPriorWeight * 4.5) / (weightSum + compPriorWeight)
+      const smoothedAvg = (weightedPlacementSum + effectivePriorWeight * 4.5) / (weightSum + effectivePriorWeight)
       const top4 = top4Count / count
       const win = winCount / count
       const built = buildBoardStages(cluster, dataset, champCosts, componentItemIds, transitionBoards)
@@ -662,6 +926,7 @@ export function aggregateRiotMatches(
       recommendedAugmentIds: [],
       stages: built.stages,
       matchStats: { sampleSize: count, avgPlacement: rawAvg, topFourRate: top4, winRate: win, pickRate: count / boardCount },
+      ...(built.flexUnits.length ? { flexUnits: built.flexUnits } : {}),
       playstyle: built.rhythmTag,
       notes: `[${built.rhythmTag}] 样本 ${count} 张棋盘 · 实测均名 ${rawAvg.toFixed(2)}（置信均名 ${smoothedAvg.toFixed(2)}）· 前四率 ${(top4 * 100).toFixed(1)}% · 登顶率 ${(win * 100).toFixed(1)}%`,
     })

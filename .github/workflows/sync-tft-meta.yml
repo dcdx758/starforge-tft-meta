@@ -37,7 +37,10 @@ jobs:
           META_MATCHES_PER_PLAYER: '20'
           META_WINDOW_HOURS: '72'
           META_HALF_LIFE_HOURS: '24'
-          META_MAX_POOL_MATCHES: '30000'
+          META_MAX_POOL_MATCHES: '50000'
+          META_MAX_COMPS: '28'
+          META_MAX_PER_TRAIT: '4'
+          META_MIN_COMP_SAMPLES: '120'
           META_POOL_FILE: data/match-pool.json
           META_OUT_FILE: data/meta-latest.json
       - name: Save 72h rolling match pool cache

@@ -263,7 +263,7 @@ async function main(): Promise<void> {
   const matchesPerPlayer = envInt('META_MATCHES_PER_PLAYER', 20, 1, 100)
   const windowHours = envInt('META_WINDOW_HOURS', 72, 1, 72)
   const halfLifeHours = envInt('META_HALF_LIFE_HOURS', 24, 1, 72)
-  const maxPoolMatches = envInt('META_MAX_POOL_MATCHES', 30_000, 100, 30_000)
+  const maxPoolMatches = envInt('META_MAX_POOL_MATCHES', 50_000, 100, 50_000)
   const newMatchesPerRegion = envInt('META_NEW_MATCHES_PER_REGION', 900, 1, 1800)
   const aggregateOnly = process.env.META_AGGREGATE_ONLY === 'true'
   const masterOnly = process.env.META_MASTER_ONLY === 'true'
@@ -413,10 +413,11 @@ async function main(): Promise<void> {
     }
     const bundle = aggregateRiotMatches(matches, {
       dataset, rank: id, targetPatch: dataset.patch, placeholderWindow, nowIso: new Date(nowMs).toISOString(),
-      minCompSamples: Math.min(envInt('META_MIN_COMP_SAMPLES', 12, 3, 200), Math.max(3, Math.ceil(matches.length / 20))),
-      maxComps: envInt('META_MAX_COMPS', 64, 40, 80),
+      minCompSamples: Math.min(envInt('META_MIN_COMP_SAMPLES', 120, 3, 500), Math.max(3, Math.ceil(matches.length / 20))),
+      maxComps: envInt('META_MAX_COMPS', 28, 12, 80),
+      minPickRate: matches.length >= 800 ? 0.003 : 0,
       windowHours, halfLifeHours,
-      maxPerPrimaryTrait: envInt('META_MAX_PER_TRAIT', 8, 4, 20),
+      maxPerPrimaryTrait: envInt('META_MAX_PER_TRAIT', 4, 2, 20),
     })
     if (!bundle.data.statsSample?.boards) {
       console.warn(file + ' 没有可用的当前卡池棋盘，保留已发布快照')

@@ -109,8 +109,16 @@ function cleanEntities(
     const stages = { early: board(guide.stages.early), mid: board(guide.stages.mid), late: board(guide.stages.late) }
     if (guide.stages.late.length && !stages.late.length) return []
     const official = guide.official
+    const seenFlex = new Set<string>()
+    const flexUnits = guide.flexUnits?.flatMap((entry) => {
+      const championId = champion(entry.championId)?.id
+      if (!championId || seenFlex.has(championId)) return []
+      seenFlex.add(championId)
+      return [{ ...entry, championId }]
+    })
     return [{ ...guide, stages, coreCarryIds: ids(guide.coreCarryIds, champion),
       recommendedAugmentIds: ids(guide.recommendedAugmentIds, augment),
+      ...(flexUnits !== undefined ? (flexUnits.length ? { flexUnits } : { flexUnits: undefined }) : {}),
       official: official && { ...official,
         alternativeAugmentIds: official.alternativeAugmentIds && ids(official.alternativeAugmentIds, augment),
         equipment: official.equipment?.flatMap((entry) => {

@@ -166,6 +166,7 @@ export interface TftCompGuide {
   notes?: string
   playstyle?: '赌狗追三' | '速8' | '高费九五' | '常规运营'
   matchStats?: { sampleSize: number; avgPlacement: number; topFourRate: number; winRate: number; pickRate?: number }
+  flexUnits?: Array<{ championId: string; rate: number; avgPlacement?: number }>
   official?: {
     grade?: string
     level?: number

@@ -119,7 +119,7 @@ function boardUnit(value: unknown): value is TftBoardUnit {
 
 export function validCompGuide(value: unknown): value is TftCompGuide {
   if (!row(value) || !keys(value, ['id', 'name', 'tier', 'stages', 'coreCarryIds', 'recommendedAugmentIds',
-    'teamPlannerCode', 'pinned', 'tags', 'notes', 'playstyle', 'matchStats', 'official']) || !validId(value.id) || !text(value.name, 100) ||
+    'teamPlannerCode', 'pinned', 'tags', 'notes', 'playstyle', 'matchStats', 'flexUnits', 'official']) || !validId(value.id) || !text(value.name, 100) ||
     typeof value.tier !== 'string' || !/^[SABCD]$/.test(value.tier)) return false
   const stages = value.stages
   if (!row(stages) || !keys(stages, STAGES) || !STAGES.every((stage) => {
@@ -137,6 +137,11 @@ export function validCompGuide(value: unknown): value is TftCompGuide {
       integer(value.matchStats.sampleSize, 1, Number.MAX_SAFE_INTEGER) && bounded(value.matchStats.avgPlacement, 1, 8) &&
       bounded(value.matchStats.topFourRate, 0, 1) && bounded(value.matchStats.winRate, 0, 1) &&
       (value.matchStats.pickRate === undefined || bounded(value.matchStats.pickRate, 0, 1))) &&
+    (value.flexUnits === undefined || Array.isArray(value.flexUnits) && value.flexUnits.length <= 10 &&
+      unique(value.flexUnits.map((entry) => row(entry) ? entry.championId : undefined)) &&
+      value.flexUnits.every((entry) => row(entry) && keys(entry, ['championId', 'rate', 'avgPlacement']) &&
+        validId(entry.championId) && bounded(entry.rate, 0, 1) &&
+        (entry.avgPlacement === undefined || bounded(entry.avgPlacement, 1, 8)))) &&
     (value.notes === undefined || typeof value.notes === 'string' && value.notes.length <= 3000) &&
     (value.teamPlannerCode === undefined || typeof value.teamPlannerCode === 'string' &&
       /^(?:02[0-9a-f]{30}|01[0-9a-f]{20})TFTSet\d+(?:_[a-z0-9]+)?$/i.test(value.teamPlannerCode))
